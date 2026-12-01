@@ -1284,3 +1284,85 @@ if (U16(0x8010AC4A) == 0 && !in_cutscene && cam_mode != 9 && fps_should_override
 - **Tremedeira no multiplayer:** duas causas prováveis:
   1. `fps_can_activate` exigia `MODE & 1`, mas no co-op o mod põe `MODE = 2` em partes do quadro (split screen). Nas chamadas com `MODE = 2`, a câmera e o desenho voltavam para 3ª pessoa e a vista pulava entre as duas. Agora aceita `MODE` 1 ou 2.
   2. O `Eye` sai dos ombros calculados por `func_80069D44` (`0x8005A4BC`, dentro de `func_80059E5C`). No split screen a câmera de um jogador pode rodar antes do update dele, usando os ombros do quadro anterior, e os braços (desenhados com os ossos novos) tremiam em relação à vista. Agora `fps_write_cam` também roda no fim do update do jogador (`lm_player_end`), com os ossos já atualizados.
+
+## Passo 64: mira e caminhada no estilo FPS
+
+- **Pedido:** mira e caminhada da 1ª pessoa mais parecidas com um FPS.
+- **Mira (`fps_player_input`):**
+  - zona morta radial com reescala (`fps_radial`, 0.13), sem o efeito "grudado nos eixos" da zona morta quadrada;
+  - curva de resposta `0.25 + 0.75·m²`: empurrão leve dá mira fina, analógico no fim dá velocidade máxima;
+  - aceleração de giro: com o analógico todo para o lado, a velocidade horizontal sobe até +75% em ~18 quadros e zera na hora ao soltar ou mudar de direção;
+  - suavização leve da velocidade (≈1 quadro) contra tremor do analógico;
+  - velocidades base `FPS_YAW_RATE` 0.050 e `FPS_PITCH_RATE` 0.034 rad/quadro, multiplicadas pela opção `fps_sens` (Low 0.70, Medium 1.0, High 1.35, Very high 1.75); `fps_invert` inverte o eixo Y. C-Esquerda/Direita/Baixo continuam funcionando.
+- **Caminhada (`coop_fps_move_begin`):**
+  - velocidade proporcional ao analógico (zona morta radial 0.15): frente 7.8, trás 5.2, lado 6.4 unidades/quadro;
+  - aceleração (taxa 0.22 por quadro) e frenagem/inversão mais rápida (0.34) em vez de começar e parar seco;
+  - a animação das pernas usa a velocidade real: amplitude e cadência do passo acompanham a velocidade, sem pé deslizando ao andar devagar;
+  - durante o *stagger* de dano (ações 18..20) a velocidade é zerada.
+- Todo reset de estado da 1ª pessoa passa por `fps_reset_motion(k)`.
+
+## Passo 65: caminhada da 1ª pessoa vista pelo parceiro, mira em cruz e laser desligado
+
+- **Relato:** na tela do Engineer, o Jean-Luc em 1ª pessoa parecia "rebolar" ao andar.
+- **Causa:** `coop_fps_ik_end` somava (`+=`) valores em `+0x0D44`/`+0x0D48` (torção/rolagem da pelve) e `+0x0D58`/`+0x0D64` (tornozelos). Na ROM esses campos só são **lidos** (`0x8006A118`, `0x8006A128`); nenhuma instrução grava neles com esse offset, então as somas se acumulavam quadro a quadro e o quadril girava cada vez mais. O mod também deslocava a pelve para os lados e o peito em outra fase, o que reforçava o rebolado. Todos os outros campos que o mod soma (`+0x0F18`, `+0x0F3C`, `+0x0F48`, `+0x0F54`, `+0x0F60`, `+0x0F9C..+0x0FC0`, pés `+0x0F20..+0x0F34`) são regravados pelo jogo a cada quadro (conferido na ROM).
+- **Correção:**
+  - sem escrita em `+0x0D44/48/58/64`, sem deslocamento lateral da pelve e sem balanço lateral do tronco; ficou só um leve sobe-e-desce (mais alto quando os pés se cruzam, mais baixo com os pés afastados) e um agachamento leve ao andar;
+  - passada proporcional à velocidade (`12 + 18·v`), com o balanço lateral dos pés limitado a 7 (metade da base é 10.5), para as pernas não se cruzarem no *strafe*;
+  - cadência casada com a velocidade (`ω = v·π / (2·passada)`, limite 0.08..0.42 rad/quadro): o pé apoiado não desliza no chão;
+  - pé levanta menos (9 em vez de 16).
+- **Laser desligado na 1ª pessoa:** o laser é um objeto próprio, com desenho em `func_80077640` (registrado em `0x80077C34`/`0x80077D14`; `a0 + 0x20` = objeto do jogador, `+0x2C` = dados do jogador). A função sai logo se `STATE & 8` (`0x80077660`); `coop_laser_draw_begin/end` ligam esse bit só durante a chamada do laser de um jogador em 1ª pessoa e o desligam em seguida. O laser some nas duas telas enquanto a 1ª pessoa estiver ativa. **Precisa de `func_80077640` (`size = 0x57C`) em `winback.us.syms.toml`.**
+- **Mira em cruz:** `fps_crosshair_draw`, chamada no fim de `func_800CF6A8` (HUD de cada jogador), desenha quatro linhas brancas com contorno escuro no centro da vista (x 160; y 60/180 no 2P, 120 no 1P) com `func_8007CBC8` + `func_8007CD50`. A abertura cresce ao andar e ao atirar (ação 4) e volta ao parar. No widescreen usa a âncora central.
+- **Correção da documentação:** a referência antiga a `func_800A2890` como desenho do laser vinha do mapeamento errado (Passo 63c); o laser é `func_80077640`.
+
+## Passo 66: laser continuava, mira fora do tiro e 1ª pessoa atravessando paredes
+
+- **Relato (teste do Passo 65):** o laser não sumiu; a mira em cruz ficava "torta", fora de onde o tiro sai, e grande demais; andando em 1ª pessoa o personagem atravessava paredes.
+- **Paredes:** a ação de andar (1, `0x8005BBEC`) testa o caminho com `func_80044928` (`0x8005D00C..0x8005D53C`) antes de se mover; a ação de mirar (3, `0x8005DC88`), em que a 1ª pessoa fica, nunca move o jogador e por isso não testa nada. O texto do Passo 63 ("colisão completa em `func_80054178`") estava errado: `func_8004127C` ali é só busca de piso/zona. **Correção:** `fps_step_clear` roda o teste de linha do jogo antes de cada passo, do corpo até a posição nova mais o raio (26), na altura do joelho (Y+40) e do peito (Y+100). Se bater, tenta só o eixo X do mundo, depois só o Z (desliza na parede), senão para. Acertar um jogador (resultado 2 com `D_8011D4D4` = P1/P2) não bloqueia.
+- **Laser:** os objetos em `func_80077640` são mesmo o laser (tipo `0x11`, prioridade de desenho `+0x30 = 0x80`, desenhados na passada do laser, `func_80026A10(..., 0x80)` → `func_800280C4(0x80)`). O hook direto em `func_80077640`, função só chamada por ponteiro, não teve efeito. **Correção:** hook em `func_800280C4` (percorre a lista de desenho `D_8013AA14`, próximo em `+0x14`, e só desenha se `+0x35 == 1`): zera `+0x35` dos lasers de jogadores em 1ª pessoa durante o laço e devolve no retorno. Com `log` ligado, `coop: lad fps_laser_hidden <jogador> <objeto> <máscara> <tipo>` aparece uma vez a cada vez que a 1ª pessoa é ligada.
+- **Mira:** o tiro sai da matriz da mão direita (`+0x1698`, 3x4: eixo X `+0x1698`, eixo Y `+0x16A4`, eixo Z `+0x16B0`, posição `+0x16BC`), boca do cano = pos + X·lat + Y·(comp − 3), `lat`/`comp` em `D_8010D470`/`D_8010D472` por arma (`+0x1758`) (a seção 6.4 dizia `0x8011D470`, errado), na direção do eixo Y. A câmera fica acima da arma e o IK não alinha a arma exatamente com ela, então uma cruz fixa no centro errava. Agora a cruz vai para o ponto onde esse raio bate: busca binária com `func_80044928` (até 2400) e projeção com a câmera da 1ª pessoa (`fovy` em `F32(0x80103758)`, vista 320x120 na tela dividida, 320x240 numa vista só). Linhas de 3 px, abertura 2 px, sombra de 1 px; abre um pouco ao andar e atirar; suavizada pela metade a cada quadro.
+- **Símbolos novos em `winback.us.syms.toml`:** `func_800280C4` (`0x98`) e `func_80044928` (`0x470`).
+
+## Passo 67: mira fora da tela e 1ª pessoa passando por outros obstáculos
+
+- **Relato (teste do Passo 66):** a cruz ia para fora da vista; as paredes passaram a bloquear, mas outros obstáculos ainda eram atravessados.
+- **Como o jogo limita a caminhada (achados):** `func_800532CC` chama `func_80057810` (`0x80053590`), que tira o deslocamento da própria animação, grava em `+0x18/+0x20` e chama `func_80053DF0` (piso/zona `func_8004127C`, caixas/pilares/portas `func_8003FCE4`, que só registra contato em `+0x1814`, `+0x182C/+0x1830/+0x185C/+0x1860` para cobertura e chute). O resultado liga/desliga o bit `0x10` de `+0xF4`, e `func_80054178` usa `+0x18/+0x20` quando ele está ligado. Na ação de mirar a animação não anda, então nada disso via o passo injetado pelo mod (que ainda apaga o bit `0x10`).
+- **Correção (`fps_step_clear`):** além do teste de linha (paredes), cada passo agora exige:
+  - **piso** sob a posição nova e um raio à frente: `func_8004127C(&xyz, sala, &zona, 0)` (a mesma busca dos pés em `0x80054C38`), e, se não achar, a busca larga com flag 1 (`0x80057AF0`) para passagens entre salas; zona plana (`D_801D41D4 + zona·0x3C`, bit 8) com altura (`+2`) a mais de 40 da do jogador também bloqueia (beirada, topo de caixa). Se nem a posição atual tiver piso, o teste de piso é pulado para não prender o jogador;
+  - **personagens** (lista `D_801788F0`, vivos, altura parecida) não podem ficar a menos de 46 de distância se o passo aproxima.
+- **Mira:** a distância projetada nunca é menor que 250 (um acerto logo na boca do cano punha o ponto colado na câmera); se o ponto cair a mais de 90 px do centro na horizontal ou a 3/4 da meia altura na vertical, a cruz volta ao centro. Com `log`: `coop: lad fps_xhair <jogador> <boca x y z> <direção x1000 x y z> <distância> <tela x y>` uma vez por ativação.
+- **Símbolo novo:** `func_8004127C` (`0x2C4`).
+
+## Passo 68: cruz removida, laser certo e grade da sacada
+
+- **Relato (teste do Passo 67, com imagem):** o P1 em 1ª pessoa atravessou a grade de uma sacada; o laser continuava aparecendo; pedido para remover a cruz.
+- **Cruz removida** (`fps_crosshair_draw` e a projeção saíram; a chamada no fim de `func_800CF6A8` também).
+- **Laser:** os objetos de `func_80077640` (tipo `0x11`, Passos 65 e 66) são **rastros**, não o laser. O laser de mira é o objeto criado em `0x80046D18` (`func_80027470(1, 4, 0x80)`) com desenho `func_80047498`: uma linha `G_LINE3D` (`0x08000200` em `0x80047560`), cor `0xFF462896`, dono em `+0x20`. O hook em `func_800280C4` agora procura essa função. Sem a cruz, o laser é o que mostra onde o tiro vai, então ele fica **visível por padrão**; a opção nova `fps_laser` (`On`/`Off`) esconde.
+- **Grade:** as linhas em Y+40 e Y+100 passavam pelos vãos. A ação de andar (`0x8005CE54..0x8005D00C`) traça a linha da **pelve** (`+0x164..+0x16C`, gravada pelo IK em `0x8006A0C4`) até um ponto à frente na **altura do pé**. `fps_step_clear` faz o mesmo (até o passo + raio + 14, em Y+2) e mais uma linha baixa em Y+12.
+
+## Passo 69: procurando uma animação de andar mirando
+
+- **Pedido:** usar uma animação do próprio jogo do personagem andando com a arma apontada.
+- **Achados:**
+  - As tabelas de animação do jogador (`D_801053E0..D_80105780`, grupos de uma entrada por classe de arma, índice por `D_80105C70[arma]`) só têm: parado, andar/correr (ação 1, ex.: 1259/2200), levantar a arma (ação 2, `D_801055C2/E2/610/630`), mirar (ação 3, pose `D_80105650`) e abaixar (`D_80105522/42/70/90`, de pé/agachado). **Não há "andar mirando" para o jogador.**
+  - Os inimigos andam com a arma levantada e as animações são as mesmas para todos os modelos humanos (o Engineer usa as do jogador). Os seletores de animação dos inimigos (`0x800CA174`, `0x800CA264`, `0x800CA968`, `0x800CAB80`, `0x800CAF94`, `0x800CB384`, ...) devolvem, entre outras, 1811/1813, 1613/1632/1634, 2325..2329 e 1693/1694. Em `0x800CA2E4` o inimigo testa a linha da pelve dele até a do alvo (`func_80044928`) e, se enxerga, usa **1813**: forte candidata a "avançar apontando".
+- **Implementação (para testar no jogo):** opções `fps_walk_anim` (`Procedural`, as candidatas acima, `Custom`) e `fps_walk_anim_id` (número usado com `Custom`). Com uma animação escolhida, andando para a frente em 1ª pessoa, `coop_fps_anim_begin` (hook em `func_800532CC`, depois do handler da ação e antes da amostragem) grava o ID em `+0x16E0/+0x16E2` e devolve a pose de mira ao parar; as pernas procedurais ficam desligadas enquanto isso. Para trás e de lado continua o procedural. Com `log`: `coop: lad fps_walk_anim <jogador> <animação> <anterior> <anterior2>`.
+- **Símbolo novo:** `func_800532CC` (`0x484`).
+
+## Passo 70: localizador de animações
+
+- **Relato:** a animação de andar apontando existe no jogo: missão 30 (a última), quando o Jean-Luc entra numa porta.
+- **Ferramenta:** com `log` ligado, `coop_fps_draw_begin` (desenho do jogador, roda em todo quadro, também em cenas) imprime, em **decimal**, cada troca da animação tocando (`+0x16E4`) ou pedida (`+0x16E0`) de cada jogador: `coop: anim P<1|2> playing <id> requested <id> action <ação> stage <fase>`, com ` (scene)` quando `CUTSCENE_FLAG` está ligado ou `STATE & 1` está desligado. O número vai direto na opção `fps_walk_anim_id` (com `fps_walk_anim` = `Custom`).
+
+## Passo 71: arma tremendo na 1ª pessoa só com 2 jogadores
+
+- **Relato:** em 1ª pessoa a arma treme, mas só no 2 PLAYER.
+- **Causa provável:** o `Eye` sai do meio dos ombros e a arma do osso da mão, os dois refeitos por `func_80069D44` no update do jogador. Na tela dividida as câmeras e os updates dos dois jogadores rodam numa ordem que muda, e um `Eye` escrito com ossos de outro momento faz a vista andar contra a arma a cada quadro. O Passo 63e (reescrever no fim do update) não bastou.
+- **Correção:** `coop_fps_view_begin`, hook em `func_800262FC(dl, vista, aspecto)` (chamada por `func_80026A10` em `0x80026AAC`, depois de gravar a vista em `D_8016A40F`), escreve o `Eye`/`LookAt` da 1ª pessoa do jogador daquela vista (`PLAYER_PTRS[vista]`) logo antes de a projeção e o look-at serem montados, com os mesmos ossos que vão ser desenhados.
+- **Símbolo novo:** `func_800262FC` (`0x3D4`).
+
+## Passo 72: diagnóstico do tremor da arma em 2 PLAYER
+
+- **Relato (teste do Passo 71):** a arma continua tremendo para o jogador em 1ª pessoa, só no 2 PLAYER.
+- **Verificado:** `func_800262FC` lê o `Eye`/`LookAt` de cada vista exatamente nos globais que `fps_write_cam` escreve (`0x8015D6D8`, `0x801B0CE8`, `0x80178FB0`, `0x80158748`, `0x8015D268`, `0x801C3808`, `+vista·4`), com up `(0,1,0)`. As matrizes dos ossos ficam num buffer fixo do jogador (`+0x1008`, convertidas de `+0x13F8` por `func_8004B6B8` a cada desenho), iguais nas duas vistas. `func_80069D44` (ossos) é chamada de 12 lugares (`0x80033DE8`, `0x80053DBC`, `0x8005A4BC`, `0x800623EC`, scripts `0x8009Cxxx..0x8009Fxxx`, `0x800AEF90`, `0x800CBA4C`, ...).
+- **Diagnóstico (opção `log`, só com alguém em 1ª pessoa):** a cada 30 quadros, `coop: fpsdbg <eventos do quadro> | jit <P1> <P2>`. Eventos em ordem: `U<k>` update do jogador, `B<k>` ossos montados, `C<k>` câmera, `P<vista>` projeção da vista, `D<k>` desenho do jogador. `jit` = maior variação (x100) de um quadro para o outro da mão da arma (osso 14, `+0x0D10`) vista do olho da 1ª pessoa. Parado, `jit` deve ficar perto de 0; se for alto, a mão se mexe em relação ao olho; se `B` aparecer duas vezes para o mesmo jogador, os ossos são refeitos fora do update.
+- **Símbolo novo:** `func_80069D44` (`0x7C4`).

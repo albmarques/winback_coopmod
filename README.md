@@ -104,6 +104,10 @@ Defined in [`mod.toml`](mod.toml) and configurable from the in-game **Mods** men
 | `radar_map` | Radar map | `Level map`, `Full level map`, `Explored trail`, `Off` | `Level map` | Map drawn on the radar. |
 | `radar_rot` | Radar rotation fix | `0`/`90`/`180`/`270 degrees` | `0 degrees` | Extra rotation if the map looks turned. |
 | `radar_mirror` | Radar left/right fix | `Off`, `On` | `Off` | Mirror if left/right look swapped. |
+| `first_person` | First-person mode (D-pad Up) | `On`, `Off` | `On` | D-pad Up toggles a first-person view per player: left stick walks/strafes, right stick aims, A/Z fire, B reloads, C-Up switches weapon. |
+| `fps_laser` | First-person laser sight | `On`, `Off` | `On` | Show the laser sight in first person (it shows where the shot goes). |
+| `fps_sens` | First-person aim sensitivity | `Low`, `Medium`, `High`, `Very high` | `Medium` | Right-stick turn speed in first person (holding the stick fully sideways also speeds the turn up). |
+| `fps_invert` | First-person invert Y | `Off`, `On` | `Off` | Invert up/down aim in first person. |
 | `log` | Log status | `Off`, `On` | `On` | Console log (`--console`): player state, radar, friendly-fire shots, story-state changes, enemy AI (`coop: ai alert` / `coop: ai switch`). |
 
 ---

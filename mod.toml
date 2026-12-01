@@ -233,6 +233,50 @@ options = [ "On", "Off" ]
 default = "On"
 
 [[manifest.config_options]]
+id = "fps_walk_anim"
+name = "First-person walk animation"
+description = "How the character walks forward in first person, as the partner sees it. Procedural = legs moved by the mod. The numbers are game animations used by enemy soldiers that move with their guns up (test them to find the best one). Custom = the number set below."
+type = "Enum"
+options = [ "Procedural", "1813", "1811", "1613", "1632", "1634", "1269", "1259", "2329", "2327", "1693", "1694", "Custom" ]
+default = "Procedural"
+
+[[manifest.config_options]]
+id = "fps_walk_anim_id"
+name = "First-person walk animation (custom)"
+description = "Game animation number used when the walk animation option is Custom."
+type = "Number"
+min = 1
+max = 2500
+step = 1
+precision = 0
+percent = false
+default = 1813
+
+[[manifest.config_options]]
+id = "fps_laser"
+name = "First-person laser sight"
+description = "Show the weapon's laser sight in first person. It shows where the shot goes."
+type = "Enum"
+options = [ "On", "Off" ]
+default = "On"
+
+[[manifest.config_options]]
+id = "fps_sens"
+name = "First-person aim sensitivity"
+description = "How fast the right stick turns the view in first person. Holding the stick fully to the side also speeds the turn up after a moment."
+type = "Enum"
+options = [ "Low", "Medium", "High", "Very high" ]
+default = "Medium"
+
+[[manifest.config_options]]
+id = "fps_invert"
+name = "First-person invert Y"
+description = "Invert the up/down aim of the right stick in first person."
+type = "Enum"
+options = [ "Off", "On" ]
+default = "Off"
+
+[[manifest.config_options]]
 id = "log"
 name = "Log status"
 description = "Print the players' state to the log once a second (run the game with --console)."

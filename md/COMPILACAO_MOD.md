@@ -181,6 +181,15 @@ As funções abaixo foram adicionadas nesta fase do mod (menu 1P/2P, painel de m
     { name = "func_80044928", vram = 0x80044928, size = 0x470 },  # Teste de linha livre (paredes/objetos) (chamada)
 ```
 
+**1ª pessoa: laser, paredes e mira (Passos 65 e 66):**
+
+```toml
+    { name = "func_80077640", vram = 0x80077640, size = 0x57C },  # Desenho do laser de mira (não usado desde o Passo 66)
+    { name = "func_800280C4", vram = 0x800280C4, size = 0x98 },   # Laço da lista de desenho (hook, esconde o laser)
+    { name = "func_80044928", vram = 0x80044928, size = 0x470 },  # Teste de linha livre (paredes da 1ª pessoa e mira)
+    { name = "func_8004127C", vram = 0x8004127C, size = 0x2C4 },  # Busca de piso/zona (limites da 1ª pessoa, Passo 67)
+```
+
 Um `winback.us.syms.toml` gerado de novo pelo `tools/regen.sh` do WinBackRecomp já traz todas (e as da lista acima). Nele `func_800337A8` tem `0xB64` (a função termina em `0x8003430C`); listas antigas com `0xBC0` passavam do fim dela.
 
 ---

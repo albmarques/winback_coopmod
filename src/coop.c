@@ -401,13 +401,92 @@ static unsigned int fps_hidden_tbl;
 static unsigned int fps_saved_bones[15];
 static unsigned char fps_saved_lod;
 static unsigned int fps_saved_f4;
+// FPS-style input state (Passo 64): smoothed aim speed, turn boost and walk velocity.
+static float fps_aim_vx[2];   // smoothed yaw input (-1..1, before sensitivity/boost)
+static float fps_aim_vy[2];   // smoothed pitch input
+static float fps_turn_boost[2]; // 0..1, ramps up while the aim stick is pushed fully sideways
+static float fps_vel_x[2];    // walk velocity in character space, units/frame (+ = right)
+static float fps_vel_z[2];    // (+ = forward)
+static float fps_walk_sx[2];  // foot swing amplitude, character-local X (left +)
+static float fps_walk_sz[2];  // foot swing amplitude, character-local Z (forward +)
+static int fps_laser_logged[2]; // diagnostic log once per 1st-person toggle
+// Passo 69: optional walk animation from the game (option fps_walk_anim) instead of the procedural legs.
+static int fps_anim_forced[2];
+static unsigned short fps_anim_saved[2][2];
+// Passo 72: frame-order diagnostics for the 2-player gun shake (option "log", only while someone is in
+// 1st person). Every 30 frames: "coop: fpsdbg <events of the last frame> | jit <P1> <P2>", events in
+// order: U<k> player update, B<k> bones built (func_80069D44), C<k> camera (func_80034DBC),
+// P<view> view projected (func_800262FC), D<k> player drawn (func_80057100); jit = largest frame-to-frame
+// change (x100) of the gun hand (bone 14, +0x0D10) seen from the 1st-person eye.
+static char fdbg_seq[120];
+static int fdbg_n;
+static unsigned int fdbg_frame;
+static float fdbg_eye[2][3], fdbg_fwd[2][3], fdbg_up[2][3], fdbg_right[2][3];
+static float fdbg_prev[2][3];
+static int fdbg_prev_ok[2];
+static float fdbg_max[2];
+static int fdbg_on(void) {
+    return (fps_held[0] || fps_held[1]) && recomp_get_config_u32("log") != 0;
+}
+static void fdbg_ev(char c, int k) {
+    if (!fdbg_on() || fdbg_n > 112) return;
+    fdbg_seq[fdbg_n++] = c;
+    fdbg_seq[fdbg_n++] = (char)('0' + (k & 7));
+    fdbg_seq[fdbg_n++] = ' ';
+}
 
+// Walk speeds (units/frame): forward is the old 7.8, backward and sideways slower like in console FPS games.
+#define FPS_SPEED_FWD    7.8f
+#define FPS_SPEED_BACK   5.2f
+#define FPS_SPEED_STRAFE 6.4f
+// Aim: maximum turn speed (rad/frame) at Medium sensitivity, and the extra turn speed of the boost.
+#define FPS_YAW_RATE     0.050f
+#define FPS_PITCH_RATE   0.034f
+#define FPS_TURN_BOOST   0.75f
+
+// Raw N64 stick value (about -80..80) to -1..1 without dead zone (dead zone is radial, in fps_radial).
 static float fps_norm_axis(int raw_v) {
     float v = (float)raw_v * (1.0f / 60.0f);
-    if (v > -0.12f && v < 0.12f) return 0.0f;
     if (v > 1.0f) v = 1.0f;
     if (v < -1.0f) v = -1.0f;
     return v;
+}
+
+// Radial dead zone with rescale: no square "sticky axes" and the output starts at 0 right after the dead zone.
+static void fps_radial(float *x, float *y, float dz) {
+    float m2 = *x * *x + *y * *y;
+    if (m2 <= dz * dz) {
+        *x = 0.0f;
+        *y = 0.0f;
+        return;
+    }
+    float m = spawn_sqrt(m2);
+    float s = (m - dz) / (1.0f - dz);
+    if (s > 1.0f) s = 1.0f;
+    s = s / m;
+    *x *= s;
+    *y *= s;
+}
+
+static float fps_sensitivity(void) {
+    switch (recomp_get_config_u32("fps_sens")) {
+        case 0: return 0.70f;  // Low
+        case 2: return 1.35f;  // High
+        case 3: return 1.75f;  // Very high
+        default: return 1.0f;  // Medium
+    }
+}
+
+static void fps_reset_motion(int k) {
+    fps_anim_forced[k] = 0;
+    fps_move_x[k] = 0.0f;
+    fps_move_y[k] = 0.0f;
+    fps_walk_amp[k] = 0.0f;
+    fps_vel_x[k] = 0.0f;
+    fps_vel_z[k] = 0.0f;
+    fps_aim_vx[k] = 0.0f;
+    fps_aim_vy[k] = 0.0f;
+    fps_turn_boost[k] = 0.0f;
 }
 
 static int fps_can_activate(unsigned int p, int k) {
@@ -437,9 +516,7 @@ static int fps_can_activate(unsigned int p, int k) {
 static void fps_suspend_for_cutscene(void) {
     for (int k = 0; k < 2; k++) {
         unsigned int p = k ? SLOT1_DATA : SLOT0_DATA;
-        fps_move_x[k] = 0.0f;
-        fps_move_y[k] = 0.0f;
-        fps_walk_amp[k] = 0.0f;
+        fps_reset_motion(k);
         if (fps_cam_saved[k]) {
             unsigned int cam_obj = U32(CAM_PTRS + (unsigned int)k * 4u);
             if (cam_obj >= 0x80000000u && cam_obj < 0x80800000u) {
@@ -493,6 +570,115 @@ static void fps_apply_aim(unsigned int p, int k) {
 // Note: We keep the foot IK targets (+0x0F20..+0x0F34) at their clean ground positions during func_80054178 so
 // foot raycasts (0x80054C38 / 0x80054DDC) never block movement on stairs/trim, and then offset the floor-snapped
 // world-space foot IK targets in coop_fps_ik_end (func_80052600) right before func_80069D44 solves the 2-bone leg IK!
+// Passo 66: walls in 1st person. The game's walk action (1, handler 0x8005BBEC) tests the way ahead with
+// func_80044928 before moving, but the aim action (3, 0x8005DC88), where 1st person stays, never moves the
+// player and so never tests walls: the injected walk went through them. Before each step the mod runs the
+// same line test the enemies use (0 clear, 1 wall, 2 object; the object hit is in D_8011D4D4) from the body,
+// at knee and chest height, to the new position plus the body radius, and slides along the wall if blocked.
+extern int func_80044928(unsigned int obj, unsigned int from, unsigned int to);
+#define FPS_BODY_RADIUS 26.0f
+static float fps_line_from[3];
+static float fps_line_to[3];
+
+static int fps_line_blocked(unsigned int player, float x0, float y0, float z0, float x1, float y1, float z1) {
+    fps_line_from[0] = x0; fps_line_from[1] = y0; fps_line_from[2] = z0;
+    fps_line_to[0] = x1;   fps_line_to[1] = y1;   fps_line_to[2] = z1;
+    int r = func_80044928(U32(player + 0x1740), (unsigned int)fps_line_from, (unsigned int)fps_line_to);
+    if (r == 2) {
+        // Hitting a player (oneself at the start of the line, or the partner) doesn't block.
+        unsigned int h = U32(0x8011D4D4u);
+        if (h == SLOT0_DATA || h == SLOT1_DATA) return 0;
+        if (h >= 0x80000000u && h < 0x80800000u) {
+            unsigned int hd = U32(h + 0x2C);
+            if (hd == SLOT0_DATA || hd == SLOT1_DATA) return 0;
+        }
+    }
+    return r != 0;
+}
+
+// Passo 67: the line test only sees walls. The rest of the walk limits come from the floor zones: the game
+// finds the floor under a point with func_8004127C(&xyz, room, &zone, 0) (as func_80054178 does for the feet
+// at 0x80054C38), 0 = no floor there (edge of the walkable area, invisible limits, ledges, crates and other
+// solid props that are holes in the floor mesh). Zones are 0x3C bytes at D_801D41D4: flags (u16, bit 8 =
+// flat) and, for flat ones, the floor height (s16 at +2).
+extern int func_8004127C(unsigned int xyz, int room, unsigned int zone, int flag);
+static float fps_probe[3];
+static short fps_probe_zone;
+
+// 1 if there is floor at (x, z) near the player's height.
+static int fps_floor_ok(unsigned int player, float x, float z) {
+    float py = F32(player + 0x04);
+    fps_probe[0] = x;
+    fps_probe[1] = py;
+    fps_probe[2] = z;
+    fps_probe_zone = S16(player + 0x8A);
+    if (!func_8004127C((unsigned int)fps_probe, S16(player + 0x8E), (unsigned int)&fps_probe_zone, 0)) {
+        // Not in this room's floor: the wider search the game uses when a character changes room
+        // (0x80057AF0, flag 1), so open passages between rooms still work.
+        fps_probe_zone = S16(player + 0x8A);
+        if (!func_8004127C((unsigned int)fps_probe, S16(player + 0x8E), (unsigned int)&fps_probe_zone, 1)) return 0;
+    }
+    int zn = fps_probe_zone;
+    if (zn >= 0 && zn < 2048) {
+        unsigned int ze = 0x801D41D4u + (unsigned int)zn * 0x3Cu;
+        if (U16(ze) & 8) {
+            float h = (float)S16(ze + 2);
+            float dh = h - py;
+            if (dh > 40.0f || dh < -40.0f) return 0;   // a step up/down too high: ledge or crate top
+        }
+    }
+    return 1;
+}
+
+// Other characters (enemies, the partner) are solid too: list D_801788F0, next +0x1C, data +0x2C.
+static int fps_char_blocked(unsigned int player, float nx, float nz) {
+    float px = F32(player + 0x00), pz = F32(player + 0x08);
+    int guard = 0;
+    for (unsigned int o = U32(0x801788F0u); o >= 0x80000000u && o < 0x80800000u && guard < 64; o = U32(o + 0x1C), guard++) {
+        unsigned int c = U32(o + 0x2C);
+        if (c < 0x80000000u || c >= 0x80800000u || c == player) continue;
+        if (S8(c + 0x176B) <= 0) continue;
+        float cx = F32(c + 0x00), cz = F32(c + 0x08);
+        float dy = F32(c + 0x04) - F32(player + 0x04);
+        if (dy > 120.0f || dy < -120.0f) continue;
+        float n2 = (nx - cx) * (nx - cx) + (nz - cz) * (nz - cz);
+        float o2 = (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
+        if (n2 < 46.0f * 46.0f && n2 < o2) return 1;   // getting closer than two body radii
+    }
+    return 0;
+}
+
+// 1 if the body can move by (dx, dz) in world space.
+static int fps_step_clear(unsigned int player, float dx, float dz) {
+    float d2 = dx * dx + dz * dz;
+    if (d2 < 0.0001f) return 1;
+    float d = spawn_sqrt(d2);
+    float ux = dx / d, uz = dz / d;
+    float px = F32(player + 0x00), py = F32(player + 0x04), pz = F32(player + 0x08);
+    float ex = px + ux * (d + FPS_BODY_RADIUS);
+    float ez = pz + uz * (d + FPS_BODY_RADIUS);
+    if (fps_line_blocked(player, px, py + 40.0f, pz, ex, py + 40.0f, ez)) return 0;
+    if (fps_line_blocked(player, px, py + 100.0f, pz, ex, py + 100.0f, ez)) return 0;
+    // Passo 68: railings have gaps at those heights and stopped nothing. The walk action (0x8005CE54..
+    // 0x8005D00C) draws its line from the pelvis (+0x164, written by the IK at 0x8006A0C4) down to a point
+    // ahead at the feet's height; the same here, plus a low line just above the floor.
+    float hx = F32(player + 0x164), hy = F32(player + 0x168), hz = F32(player + 0x16C);
+    float fx = px + ux * (d + FPS_BODY_RADIUS + 14.0f);
+    float fz = pz + uz * (d + FPS_BODY_RADIUS + 14.0f);
+    if (hy == hy && hy > py && hy < py + 200.0f) {
+        if (fps_line_blocked(player, hx, hy, hz, fx, py + 2.0f, fz)) return 0;
+    }
+    if (fps_line_blocked(player, px, py + 12.0f, pz, ex, py + 12.0f, ez)) return 0;
+    // Floor under the new position and one body radius ahead of it (skipped if the game finds no floor
+    // even where the player stands, so an odd spot never traps the player).
+    if (fps_floor_ok(player, px, pz)) {
+        if (!fps_floor_ok(player, px + dx, pz + dz)) return 0;
+        if (!fps_floor_ok(player, ex, ez)) return 0;
+    }
+    if (fps_char_blocked(player, px + dx, pz + dz)) return 0;
+    return 1;
+}
+
 RECOMP_HOOK("func_80054178") void coop_fps_move_begin(unsigned int player) {
     if (player != SLOT0_DATA && player != SLOT1_DATA) return;
     int k = (player == SLOT1_DATA) ? 1 : 0;
@@ -501,23 +687,90 @@ RECOMP_HOOK("func_80054178") void coop_fps_move_begin(unsigned int player) {
     fps_apply_aim(player, k);
 
     unsigned short act = U16(player + 0x16EC);
-    if (act > 5 && !(act >= 18 && act <= 20)) return;
-
-    float mx = fps_move_x[k]; // positive = strafe right, negative = strafe left
-    float my = fps_move_y[k]; // positive = walk forward, negative = walk backward
-    float mag2 = mx * mx + my * my;
-    float mag = (mag2 > 0.0001f) ? spawn_sqrt(mag2) : 0.0f;
-    if (mag > 1.0f) {
-        mx /= mag;
-        my /= mag;
-        mag = 1.0f;
+    if (act > 5) {
+        // Hit stagger (18..20) and other actions: no injected walk; stop like a real FPS character would.
+        fps_vel_x[k] = 0.0f;
+        fps_vel_z[k] = 0.0f;
+        fps_walk_amp[k] *= 0.72f;
+        if (fps_walk_amp[k] < 0.01f) fps_walk_amp[k] = 0.0f;
+        return;
     }
 
-    if (mag > 0.05f && act <= 5) {
-        fps_walk_dir_x[k] = -mx / mag; // local +X is character Left; stick right (mx > 0) moves along local -X
-        fps_walk_dir_z[k] = my / mag;  // local +Z is character Forward; stick up (my > 0) moves along local +Z
-        fps_walk_amp[k] += (mag - fps_walk_amp[k]) * 0.30f;
-        fps_walk_phase[k] += 0.18f + 0.16f * mag;
+    float mx = fps_move_x[k]; // positive = strafe right, negative = strafe left (already radial dead zone, |m| <= 1)
+    float my = fps_move_y[k]; // positive = walk forward, negative = walk backward
+
+    // Target velocity proportional to the stick (light push = slow walk), with slower backpedal and strafe.
+    float tx = mx * FPS_SPEED_STRAFE;
+    float tz = my * ((my >= 0.0f) ? FPS_SPEED_FWD : FPS_SPEED_BACK);
+
+    // Acceleration / deceleration instead of instant start and stop: speeding up takes ~6 frames,
+    // stopping or reversing is quicker (~4 frames) so the walk still feels responsive.
+    float vx = fps_vel_x[k];
+    float vz = fps_vel_z[k];
+    float rate = (tx * vx + tz * vz > 0.0f && tx * tx + tz * tz >= vx * vx + vz * vz) ? 0.22f : 0.34f;
+    vx += (tx - vx) * rate;
+    vz += (tz - vz) * rate;
+    float sp2 = vx * vx + vz * vz;
+    if (sp2 < 0.04f && tx == 0.0f && tz == 0.0f) {
+        vx = 0.0f;
+        vz = 0.0f;
+        sp2 = 0.0f;
+    }
+    if (sp2 > 0.0f) {
+        // World-space step: local +X (left) = (cos yaw, -sin yaw), local +Z (forward) = (sin yaw, cos yaw).
+        float yaw = F32(player + 0x0064);
+        float sy = spawn_sin(yaw), cy = spawn_sin(yaw + 1.5707963f);
+        float lx = -vx, lz = vz;                       // local left, forward
+        float wx = lx * cy + lz * sy;
+        float wz = -lx * sy + lz * cy;
+        if (!fps_step_clear(player, wx, wz)) {
+            // Blocked: keep only the part along the wall (try each world axis), else stop.
+            if (fps_step_clear(player, wx, 0.0f)) wz = 0.0f;
+            else if (fps_step_clear(player, 0.0f, wz)) wx = 0.0f;
+            else { wx = 0.0f; wz = 0.0f; }
+            // Back to local space (inverse rotation), so the velocity and the leg animation follow.
+            lx = wx * cy - wz * sy;
+            lz = wx * sy + wz * cy;
+            vx = -lx;
+            vz = lz;
+            sp2 = vx * vx + vz * vz;
+            if (sp2 < 0.04f) {
+                vx = 0.0f;
+                vz = 0.0f;
+                sp2 = 0.0f;
+            }
+        }
+    }
+    fps_vel_x[k] = vx;
+    fps_vel_z[k] = vz;
+
+    if (sp2 > 0.0f) {
+        float sp = spawn_sqrt(sp2);
+        float norm = sp * (1.0f / FPS_SPEED_FWD); // 0..1 walk intensity for the leg animation
+        if (norm > 1.0f) norm = 1.0f;
+        float dir_x = -vx / sp; // local +X is character Left; moving right goes along local -X
+        float dir_z = vz / sp;  // local +Z is character Forward
+        fps_walk_dir_x[k] = dir_x;
+        fps_walk_dir_z[k] = dir_z;
+        fps_walk_amp[k] += (norm - fps_walk_amp[k]) * 0.30f;
+
+        // Stride (foot swing amplitude, local units): longer steps when faster. Sideways swing is capped
+        // below half the stance width (10.5) so the feet never cross when strafing.
+        float stride = 12.0f + 18.0f * norm;
+        float sx_amp = dir_x * stride;
+        if (sx_amp > 7.0f) sx_amp = 7.0f;
+        if (sx_amp < -7.0f) sx_amp = -7.0f;
+        float sz_amp = dir_z * stride;
+        fps_walk_sx[k] = sx_amp;
+        fps_walk_sz[k] = sz_amp;
+        // Cadence matched to the ground speed: a foot in stance travels 2 * stride back while the body
+        // covers the same distance, so the planted foot doesn't slide (capped for strafing).
+        float a_eff = spawn_sqrt(sx_amp * sx_amp + sz_amp * sz_amp);
+        if (a_eff < 4.0f) a_eff = 4.0f;
+        float w = sp * 1.5707963f / a_eff;
+        if (w < 0.08f) w = 0.08f;
+        if (w > 0.42f) w = 0.42f;
+        fps_walk_phase[k] += w;
         if (fps_walk_phase[k] > 6.2831853f) fps_walk_phase[k] -= 6.2831853f;
 
         // Clear bits 0x10 and 0x10000 in player + 0x00F4 so func_80054178 always takes the standard
@@ -525,14 +778,11 @@ RECOMP_HOOK("func_80054178") void coop_fps_move_begin(unsigned int player) {
         // which ignores +0x0F08/+0x0F10 and reads +0x0018/+0x0020 (0.0f), freezing movement on stairs/slopes!
         U32(player + 0x00F4) &= ~0x00010010u;
 
-        // Root motion velocity in character-local space (units per frame; 7.8f gives a brisk, responsive tactical walk)
-        float speed = 7.8f;
-        float dx_local = -mx * speed;
-        float dz_local = my * speed;
-        F32(player + 0x0F08) = dx_local;
-        F32(player + 0x0F10) = dz_local;
-        F32(player + 0x0F68) = dx_local;
-        F32(player + 0x0F70) = dz_local;
+        // Root motion in character-local space (units per frame).
+        F32(player + 0x0F08) = -vx;
+        F32(player + 0x0F10) = vz;
+        F32(player + 0x0F68) = -vx;
+        F32(player + 0x0F70) = vz;
     } else {
         fps_walk_amp[k] *= 0.72f;
         if (fps_walk_amp[k] < 0.01f) fps_walk_amp[k] = 0.0f;
@@ -543,6 +793,61 @@ RECOMP_HOOK("func_80054178") void coop_fps_move_begin(unsigned int player) {
 // and floor-height snapping on the player and world-space Pelvis (+0x0F14) / Feet (+0x0F20, +0x0F2C), and
 // immediately before 0x80055FC8 rotates the Chest (+0x0F38), Head (+0x0F44), Left Hand (+0x0F50), and Right Hand (+0x0F5C)
 // IK targets by +0x0064, +0x0158, +0x0154 and before func_80069D44 (0x8005A4BC) solves the 2-bone leg and arm IK.
+// Passo 69: a game animation for walking in 1st person. The game has no "walk while aiming" for the player
+// (its action tables, D_801053E0..D_80105780, only have stand/raise/aim/lower per weapon), but enemy
+// soldiers move with their guns up; their animation pickers (0x800CA174, 0x800CA264, 0x800CA968, ...) use
+// IDs such as 1813 (0x800CA2F4: chosen when the enemy sees its target, func_80044928 from its pelvis to the
+// target's). Animations are shared by all human models (the Engineer plays the player's). The option
+// fps_walk_anim picks one of those IDs (or a custom one) for walking mostly forward in 1st person; it is
+// written to +0x16E0/+0x16E2 (requested animation) at the start of func_800532CC, after the action handler
+// and before the animation is sampled, and the aim animation is put back when the player stops. The
+// procedural legs (coop_fps_ik_end) are skipped while the game animation plays. Root motion and aim stay
+// the mod's (+0x0F08/+0x0F10 and yaw/pitch).
+static const unsigned short fps_walk_anims[] = { 0, 1813, 1811, 1613, 1632, 1634, 1269, 1259, 2329, 2327, 1693, 1694 };
+
+static unsigned int fps_walk_anim_id(void) {
+    unsigned int opt = recomp_get_config_u32("fps_walk_anim");
+    unsigned int n = sizeof(fps_walk_anims) / sizeof(fps_walk_anims[0]);
+    if (opt < n) return fps_walk_anims[opt];
+    if (opt == n) {   // Custom
+        double v = recomp_get_config_double("fps_walk_anim_id");
+        if (v >= 1.0 && v <= 4000.0) return (unsigned int)v;
+    }
+    return 0;
+}
+
+extern void func_800532CC(unsigned int player);
+RECOMP_HOOK("func_800532CC") void coop_fps_anim_begin(unsigned int player) {
+    if (player != SLOT0_DATA && player != SLOT1_DATA) return;
+    int k = (player == SLOT1_DATA) ? 1 : 0;
+    unsigned int id = fps_walk_anim_id();
+    int want = 0;
+    if (id != 0 && fps_held[k] && fps_can_activate(player, k) && U16(player + 0x16EC) <= 5) {
+        float vx = fps_vel_x[k], vz = fps_vel_z[k];
+        // Moving, and mostly forward (the animations walk forward; backpedal/strafe keep the procedural legs).
+        want = (vx * vx + vz * vz > 0.6f) && (vz > 0.0f) && (vz * vz > vx * vx);
+    }
+    if (want) {
+        if (!fps_anim_forced[k]) {
+            fps_anim_saved[k][0] = U16(player + 0x16E0);
+            fps_anim_saved[k][1] = U16(player + 0x16E2);
+            fps_anim_forced[k] = 1;
+            if (recomp_get_config_u32("log") != 0) {
+                unsigned int v[4] = { (unsigned int)k, id, fps_anim_saved[k][0], fps_anim_saved[k][1] };
+                lad_log("fps_walk_anim", v, 4);
+            }
+        }
+        U16(player + 0x16E0) = (unsigned short)id;
+        U16(player + 0x16E2) = (unsigned short)id;
+    } else if (fps_anim_forced[k]) {
+        fps_anim_forced[k] = 0;
+        if (U16(player + 0x16E0) == (unsigned short)id) {
+            U16(player + 0x16E0) = fps_anim_saved[k][0];
+            U16(player + 0x16E2) = fps_anim_saved[k][1];
+        }
+    }
+}
+
 RECOMP_HOOK("func_80052600") void coop_fps_ik_begin(unsigned int player) {
     fps_cur_ik_player = (player == SLOT0_DATA || player == SLOT1_DATA) ? player : 0;
 }
@@ -555,16 +860,16 @@ RECOMP_HOOK_RETURN("func_80052600") void coop_fps_ik_end(void) {
     if (fps_held[k] && fps_can_activate(p, k)) {
         fps_apply_aim(p, k);
         float amp = fps_walk_amp[k];
-        if (amp > 0.01f) {
+        if (amp > 0.01f && !fps_anim_forced[k]) {
             float ph = fps_walk_phase[k];
             float s_l = spawn_sin(ph);                   // Left leg swing (-1 back .. +1 forward)
             float c_l = spawn_sin(ph + 1.5707963f);      // Left leg lift (> 0 during forward swing)
             float s_r = -s_l;                            // Right leg swing (opposite phase)
             float c_r = -c_l;                            // Right leg lift (> 0 during forward swing)
 
-            float stride = 24.0f * amp;
-            float lift_l = (c_l > 0.0f) ? (c_l * c_l * 16.0f * amp) : 0.0f;
-            float lift_r = (c_r > 0.0f) ? (c_r * c_r * 16.0f * amp) : 0.0f;
+            // Lower, quicker foot lift than before: a tactical walk keeps the feet close to the floor.
+            float lift_l = (c_l > 0.0f) ? (c_l * c_l * 9.0f * amp) : 0.0f;
+            float lift_r = (c_r > 0.0f) ? (c_r * c_r * 9.0f * amp) : 0.0f;
 
             float yaw = fps_yaw[k];
             float fwd_x = spawn_sin(yaw);
@@ -572,17 +877,17 @@ RECOMP_HOOK_RETURN("func_80052600") void coop_fps_ik_end(void) {
             float left_x = fwd_z;
             float left_z = -fwd_x;
 
-            float dir_x = fps_walk_dir_x[k];
-            float dir_z = fps_walk_dir_z[k];
+            float sx_amp = fps_walk_sx[k];
+            float sz_amp = fps_walk_sz[k];
             float px = F32(p + 0x0000);
             float pz = F32(p + 0x0008);
 
             // World-space foot IK targets centered under the hips (local X = +10.5 left / -10.5 right),
             // preserving the floor-snapped Y (+0x0F24, +0x0F30) computed by func_80054178 and adding vertical step lift.
-            float walk_lx_local = 10.5f + dir_x * (s_l * stride);
-            float walk_lz_local = 2.0f  + dir_z * (s_l * stride);
-            float walk_rx_local = -10.5f + dir_x * (s_r * stride);
-            float walk_rz_local = -2.0f + dir_z * (s_r * stride);
+            float walk_lx_local = 10.5f + sx_amp * s_l;
+            float walk_lz_local = 2.0f  + sz_amp * s_l;
+            float walk_rx_local = -10.5f + sx_amp * s_r;
+            float walk_rz_local = -2.0f + sz_amp * s_r;
 
             float walk_lx = px + walk_lx_local * left_x + walk_lz_local * fwd_x;
             float walk_lz = pz + walk_lx_local * left_z + walk_lz_local * fwd_z;
@@ -603,39 +908,25 @@ RECOMP_HOOK_RETURN("func_80052600") void coop_fps_ik_end(void) {
             F32(p + 0x0F30) += lift_r;
             F32(p + 0x0F34) = base_rz + (walk_rz - base_rz) * blend;
 
-            // World-space pelvis vertical walk bob (2 cycles per stride) and lateral weight shift
-            float bob_2x = spawn_sin(ph * 2.0f - 0.785398f);
-            float pelvis_dy = -1.8f * amp + 1.8f * amp * bob_2x;
-            float pelvis_dx = -2.2f * amp * c_l;
-            F32(p + 0x0F14) += pelvis_dx * left_x;
-            F32(p + 0x0F18) += pelvis_dy;
-            F32(p + 0x0F1C) += pelvis_dx * left_z;
+            // Pelvis: only a small vertical bob, highest when the feet pass each other and lowest when they
+            // are apart (2 cycles per stride), plus a slight crouch while walking. The old version also shifted the pelvis sideways and wrote
+            // +0x0D44/+0x0D48 (pelvis twist/roll) and +0x0D58/+0x0D64 with "+=": the game only reads those
+            // fields (0x8006A118/0x8006A128) and nothing in the ROM stores to them at those offsets, so the
+            // additions piled up frame after frame and swung the hips around: the "hip wiggle" the partner saw.
+            float bob_2x = spawn_sin(ph * 2.0f + 1.5707963f); // +1 when the feet pass (s_l = 0), -1 when apart
+            F32(p + 0x0F18) += -1.5f * amp + 0.9f * amp * bob_2x;
 
-            // Pelvis roll/yaw twist and ankle heel-to-toe pitch during stride
-            F32(p + 0x0D44) += 0.09f * s_l * amp;              // pelvis counter-yaw
-            F32(p + 0x0D48) += 0.05f * c_l * amp;              // pelvis hip roll
-            F32(p + 0x0D58) += (-0.28f * s_l * dir_z + 0.16f * c_l) * amp; // left ankle pitch
-            F32(p + 0x0D64) += (-0.28f * s_r * dir_z + 0.16f * c_r) * amp; // right ankle pitch
-
-            // Subtle upper-body and weapon walk bob in local space (rotated right after func_80052600 returns)
-            float sway_x = 0.7f * amp * s_l;
-            float bob_y  = 0.6f * amp * spawn_sin(ph * 2.0f);
-            F32(p + 0x0F38) += sway_x;
+            // Upper body stays steady on the aim (like a soldier walking with the weapon up): only the same
+            // vertical bob, a bit less on the hands so the gun barely moves in the first-person view.
+            float bob_y = 0.9f * amp * bob_2x;
             F32(p + 0x0F3C) += bob_y;
-            F32(p + 0x0F98) += sway_x;
             F32(p + 0x0F9C) += bob_y;
-            F32(p + 0x0F44) += sway_x;
             F32(p + 0x0F48) += bob_y;
-            F32(p + 0x0FA4) += sway_x;
             F32(p + 0x0FA8) += bob_y;
-            F32(p + 0x0F50) += sway_x * 0.6f;
-            F32(p + 0x0F54) += bob_y * 0.6f;
-            F32(p + 0x0FB0) += sway_x * 0.6f;
-            F32(p + 0x0FB4) += bob_y * 0.6f;
-            F32(p + 0x0F5C) += sway_x * 0.6f;
-            F32(p + 0x0F60) += bob_y * 0.6f;
-            F32(p + 0x0FBC) += sway_x * 0.6f;
-            F32(p + 0x0FC0) += bob_y * 0.6f;
+            F32(p + 0x0F54) += bob_y * 0.5f;
+            F32(p + 0x0FB4) += bob_y * 0.5f;
+            F32(p + 0x0F60) += bob_y * 0.5f;
+            F32(p + 0x0FC0) += bob_y * 0.5f;
         }
     }
 }
@@ -657,9 +948,7 @@ static void fps_player_input(unsigned int p, int k) {
                                   (unsigned int)U16(p + 0x16EC), (unsigned int)lm_open[k], (unsigned int)in_cutscene };
             lad_log("fps_blocked", v, 8);
         }
-        fps_move_x[k] = 0.0f;
-        fps_move_y[k] = 0.0f;
-        fps_walk_amp[k] = 0.0f;
+        fps_reset_motion(k);
         if (fps_held[k] && (S8(p + 0x176B) <= 0 || recomp_get_config_u32("first_person") != 0)) {
             fps_held[k] = 0;
             F32(p + 0x0154) = 0.0f;
@@ -671,9 +960,7 @@ static void fps_player_input(unsigned int p, int k) {
     if (du_pressed) {
         U16(bn) &= (unsigned short)~0x0800u;
         fps_held[k] ^= 1;
-        fps_move_x[k] = 0.0f;
-        fps_move_y[k] = 0.0f;
-        fps_walk_amp[k] = 0.0f;
+        fps_reset_motion(k);
         if (fps_held[k]) {
             unsigned short act = U16(p + 0x16EC);
             if (act == 3 || act == 4 || act == 5) {
@@ -683,6 +970,7 @@ static void fps_player_input(unsigned int p, int k) {
                 fps_yaw[k] = F32(p + 0x0064);
                 fps_pitch[k] = 0.0f;
             }
+            fps_laser_logged[k] = 0;
             if (recomp_get_config_u32("log") != 0) {
                 winback_mod_log(k ? "coop: fps P2 on" : "coop: fps P1 on");
             }
@@ -697,36 +985,66 @@ static void fps_player_input(unsigned int p, int k) {
     }
 
     if (!fps_held[k]) {
-        fps_move_x[k] = 0.0f;
-        fps_move_y[k] = 0.0f;
-        fps_walk_amp[k] = 0.0f;
+        fps_reset_motion(k);
         return;
     }
 
-    // Left analog stick: walk forward/backward and strafe left/right while aiming in 1st person
+    // Left analog stick: walk forward/backward and strafe left/right while aiming in 1st person.
+    // Use whichever source (N64 pad or host pad) is pushed further, then a radial dead zone.
     float lx = fps_norm_axis(S8(raw + 2));
     float ly = fps_norm_axis(S8(raw + 3));
     float wx = wpad.left_x;
     float wy = wpad.left_y;
-    if ((wx > 0.15f || wx < -0.15f) && (wx * wx > lx * lx)) lx = wx;
-    if ((wy > 0.15f || wy < -0.15f) && (wy * wy > ly * ly)) ly = wy;
+    if (wx * wx + wy * wy > lx * lx + ly * ly) {
+        lx = wx;
+        ly = wy;
+    }
+    fps_radial(&lx, &ly, 0.15f);
     fps_move_x[k] = lx;
     fps_move_y[k] = ly;
 
     // Right analog stick (or C-Left / C-Right / C-Down, leaving C-Up 0x0008 for weapon switch): rotate 1st-person aim
-    float sx = (wpad.right_x > 0.15f || wpad.right_x < -0.15f) ? wpad.right_x : 0.0f;
-    float sy = (wpad.right_y > 0.15f || wpad.right_y < -0.15f) ? wpad.right_y : 0.0f;
-    if (sx == 0.0f) {
+    float sx = wpad.right_x;
+    float sy = wpad.right_y;
+    fps_radial(&sx, &sy, 0.13f);
+    if (recomp_get_config_u32("fps_invert") == 1) sy = -sy;
+    float amag2 = sx * sx + sy * sy;
+    if (amag2 > 0.0f) {
+        // Response curve (blend of linear and cubic): small pushes give fine aim, full push keeps full speed.
+        float curve = 0.25f + 0.75f * amag2;
+        sx *= curve;
+        sy *= curve;
+    } else {
         if (raw_btn & 0x0002u) sx = -0.8f;      // C-Left
         else if (raw_btn & 0x0001u) sx = 0.8f;  // C-Right
-    }
-    if (sy == 0.0f) {
         if (raw_btn & 0x0004u) sy = -0.8f;      // C-Down
     }
 
-    // Positive sx (stick right) decreases yaw; positive sy (stick up) increases pitch.
-    fps_yaw[k] -= sx * 0.045f;
-    fps_pitch[k] += sy * 0.035f;
+    // Turn boost: holding the stick fully to the side ramps the turn speed up over ~0.3 s (like console FPS),
+    // any other input drops it at once so stopping on a target stays precise.
+    float ax = (sx < 0.0f) ? -sx : sx;
+    if (ax > 0.75f && ax * ax > 3.0f * sy * sy) {
+        fps_turn_boost[k] += 1.0f / 18.0f;
+        if (fps_turn_boost[k] > 1.0f) fps_turn_boost[k] = 1.0f;
+    } else {
+        fps_turn_boost[k] = 0.0f;
+    }
+
+    // Light smoothing (about 1 frame) removes stick jitter without noticeable lag; release stops faster.
+    float sm_x = (sx == 0.0f) ? 0.75f : 0.6f;
+    float sm_y = (sy == 0.0f) ? 0.75f : 0.6f;
+    fps_aim_vx[k] += (sx - fps_aim_vx[k]) * sm_x;
+    fps_aim_vy[k] += (sy - fps_aim_vy[k]) * sm_y;
+    if (sx == 0.0f && fps_aim_vx[k] > -0.01f && fps_aim_vx[k] < 0.01f) fps_aim_vx[k] = 0.0f;
+    if (sy == 0.0f && fps_aim_vy[k] > -0.01f && fps_aim_vy[k] < 0.01f) fps_aim_vy[k] = 0.0f;
+
+    float sens = fps_sensitivity();
+    float b = fps_turn_boost[k];
+    float boost = 1.0f + FPS_TURN_BOOST * b * b; // eased in
+
+    // Positive x (stick right) decreases yaw; positive y (stick up) increases pitch.
+    fps_yaw[k] -= fps_aim_vx[k] * FPS_YAW_RATE * sens * boost;
+    fps_pitch[k] += fps_aim_vy[k] * FPS_PITCH_RATE * sens;
     if (fps_pitch[k] > 0.75f) fps_pitch[k] = 0.75f;
     if (fps_pitch[k] < -0.55f) fps_pitch[k] = -0.55f;
 
@@ -814,6 +1132,36 @@ RECOMP_HOOK("func_80057100") void coop_fps_draw_begin(unsigned int obj) {
     unsigned int player = U32(obj + 0x2C);
     if (player != SLOT0_DATA && player != SLOT1_DATA) return;
     int k = (player == SLOT1_DATA) ? 1 : 0;
+    fdbg_ev('D', k);
+    // Passo 70: animation finder. With "log" on, every change of a player's playing animation (+0x16E4) or
+    // requested one (+0x16E0) is printed, also during scenes (this draw runs every frame):
+    // coop: lad anim <player> <playing> <requested> <action> <stage> <CUTSCENE_FLAG> <STATE>
+    if (recomp_get_config_u32("log") != 0) {
+        static unsigned short anim_seen[2][2] = { { 0xFFFF, 0xFFFF }, { 0xFFFF, 0xFFFF } };
+        unsigned short cur = U16(player + 0x16E4), req = U16(player + 0x16E0);
+        if (cur != anim_seen[k][0] || req != anim_seen[k][1]) {
+            anim_seen[k][0] = cur;
+            anim_seen[k][1] = req;
+            // Decimal, so the number can be typed straight into "First-person walk animation (custom)".
+            unsigned int v[5] = { (unsigned int)k + 1u, cur, req, U16(player + 0x16EC), U8(0x8016A4EB) };
+            static const char *lbl[5] = { "coop: anim P", " playing ", " requested ", " action ", " stage " };
+            static char line[120];
+            int n = 0;
+            for (int i = 0; i < 5; i++) {
+                for (const char *t = lbl[i]; *t && n < 100; t++) line[n++] = *t;
+                char dig[10];
+                int nd = 0;
+                unsigned int x = v[i];
+                do { dig[nd++] = (char)('0' + x % 10u); x /= 10u; } while (x != 0 && nd < 10);
+                while (nd > 0 && n < 110) line[n++] = dig[--nd];
+            }
+            if (U8(CUTSCENE_FLAG) != 0 || !(U16(STATE) & 1)) {
+                for (const char *t = " (scene)"; *t && n < 118; t++) line[n++] = *t;
+            }
+            line[n] = 0;
+            winback_mod_log(line);
+        }
+    }
     if (!fps_held[k] || !fps_can_activate(player, k)) return;
     int vp = drawing_split ? (U8(0x8016A40F) ? 1 : 0) : 0;
     unsigned int vp_player = U32(PLAYER_PTRS + (unsigned int)vp * 4u);
@@ -846,6 +1194,54 @@ RECOMP_HOOK_RETURN("func_80057100") void coop_fps_draw_end(void) {
         fps_emit_dynamic_elbows(player);
         U32(player + 0x00F4) = fps_saved_f4;
     }
+}
+
+// Passo 65/66: no laser sight in 1st person (the crosshair replaces it).
+// The aiming laser is an object (type +0x33 = 0x11) whose draw function (+0x28) is func_80077640, set at
+// 0x80077C34 / 0x80077D14; +0x20 = its owner (player object), owner + 0x2C = player data. It is drawn in the
+// laser pass of each view by the draw-list walker func_800280C4(mask = 0x80): list head D_8013AA14, next
+// +0x14, and an object is drawn only if (+0x30 & mask), (+0x36 & STATE & 0xFF00) and +0x35 == 1.
+// The first try (Passo 65) hooked func_80077640 itself, which is only reached through that pointer, and
+// the laser stayed. Now the walker (called with jal) clears +0x35 of the lasers of players in 1st person
+// for the walk and puts it back right after.
+// Passo 68: the objects drawn by func_80077640 (type 0x11) turned out to be motion trails. The laser sight
+// is the object made at 0x80046D18 (func_80027470(1, 4, 0x80)) with draw function func_80047498: one red
+// G_LINE3D (colour 0xFF462896, 0x08000200 at 0x80047560), owner at +0x20. Hidden only when the option
+// fps_laser is Off (default On: without the crosshair the laser is what shows where the shot goes).
+#define FPS_LASER_DRAW 0x80047498u
+static unsigned int fps_laser_obj[8];
+static unsigned char fps_laser_vis[8];
+static int fps_laser_n;
+
+RECOMP_HOOK("func_800280C4") void coop_drawlist_begin(unsigned int mask) {
+    fps_laser_n = 0;
+    if (!fps_held[0] && !fps_held[1]) return;
+    if (recomp_get_config_u32("fps_laser") == 0) return;   // 0 = On (laser shown)
+    int guard = 0;
+    for (unsigned int o = U32(0x8013AA14u); o >= 0x80000000u && o < 0x80800000u && guard < 512; o = U32(o + 0x14), guard++) {
+        if (U32(o + 0x28) != FPS_LASER_DRAW) continue;
+        unsigned int owner = U32(o + 0x20);
+        if (owner < 0x80000000u || owner >= 0x80800000u) continue;
+        unsigned int p = U32(owner + 0x2C);
+        if (p != SLOT0_DATA && p != SLOT1_DATA) continue;
+        int k = (p == SLOT1_DATA) ? 1 : 0;
+        if (!fps_held[k] || !fps_can_activate(p, k)) continue;
+        if (fps_laser_n >= 8) break;
+        fps_laser_obj[fps_laser_n] = o;
+        fps_laser_vis[fps_laser_n] = U8(o + 0x35);
+        fps_laser_n++;
+        U8(o + 0x35) = 0;
+        if (!fps_laser_logged[k] && recomp_get_config_u32("log") != 0) {
+            fps_laser_logged[k] = 1;
+            unsigned int v[4] = { (unsigned int)k, o, mask, (unsigned int)S16(U32(o + 0x2C)) };
+            lad_log("fps_laser_hidden", v, 4);
+        }
+    }
+}
+
+RECOMP_HOOK_RETURN("func_800280C4") void coop_drawlist_end(void) {
+    for (int i = 0; i < fps_laser_n; i++) U8(fps_laser_obj[i] + 0x35) = fps_laser_vis[i];
+    fps_laser_n = 0;
 }
 
 // Override gameplay camera (func_80034DBC) for any player holding D-pad Up.
@@ -886,6 +1282,7 @@ RECOMP_HOOK_RETURN("func_80034DBC") void coop_fps_cam_end(void) {
     unsigned int player = U32(player_obj + 0x2C);
     if (player != SLOT0_DATA && player != SLOT1_DATA) return;
     int k = (player == SLOT1_DATA) ? 1 : 0;
+    fdbg_ev('C', k);
     if (!fps_held[k] || !fps_can_activate(player, k)) {
         if (S8(player + 0x176B) <= 0) fps_held[k] = 0;
         return;
@@ -955,6 +1352,11 @@ static void fps_write_cam(unsigned int player, int k, unsigned int cam_data, int
     float look_y = eye_y + fwd_y * 400.0f;
     float look_z = eye_z + fwd_z * 400.0f;
 
+    fdbg_eye[k][0] = eye_x;  fdbg_eye[k][1] = eye_y;  fdbg_eye[k][2] = eye_z;
+    fdbg_fwd[k][0] = fwd_x;  fdbg_fwd[k][1] = fwd_y;  fdbg_fwd[k][2] = fwd_z;
+    fdbg_up[k][0] = up_x;    fdbg_up[k][1] = up_y;    fdbg_up[k][2] = up_z;
+    fdbg_right[k][0] = right_x; fdbg_right[k][1] = 0.0f; fdbg_right[k][2] = right_z;
+
     F32(cam_data + 0x00) = eye_x;
     F32(cam_data + 0x04) = eye_y;
     F32(cam_data + 0x08) = eye_z;
@@ -995,6 +1397,79 @@ static void fps_write_cam(unsigned int player, int k, unsigned int cam_data, int
     F32(0x80158748u + (unsigned int)idx * 4u) = look_x;
     F32(0x8015D268u + (unsigned int)idx * 4u) = look_y;
     F32(0x801C3808u + (unsigned int)idx * 4u) = look_z;
+}
+
+static unsigned int fdbg_bone_player;
+RECOMP_HOOK("func_80069D44") void coop_fdbg_bones_begin(unsigned int player) {
+    fdbg_bone_player = player;
+}
+RECOMP_HOOK_RETURN("func_80069D44") void coop_fdbg_bones_end(void) {
+    unsigned int p = fdbg_bone_player;
+    fdbg_bone_player = 0;
+    if (p == SLOT0_DATA) fdbg_ev('B', 0);
+    else if (p == SLOT1_DATA) fdbg_ev('B', 1);
+}
+
+// Prints the frame's events every 30 frames (called at the end of the frame's draw).
+static void fdbg_flush(void) {
+    fdbg_frame++;
+    if (fdbg_on() && (fdbg_frame % 30u) == 0u) {
+        static char line[180];
+        int n = 0;
+        for (const char *t = "coop: fpsdbg "; *t; t++) line[n++] = *t;
+        for (int i = 0; i < fdbg_n && n < 150; i++) line[n++] = fdbg_seq[i];
+        for (const char *t = "| jit"; *t; t++) line[n++] = *t;
+        for (int k = 0; k < 2; k++) {
+            unsigned int v = (unsigned int)(fdbg_max[k] * 100.0f);
+            char dig[10];
+            int nd = 0;
+            do { dig[nd++] = (char)('0' + v % 10u); v /= 10u; } while (v != 0 && nd < 9);
+            line[n++] = ' ';
+            while (nd > 0 && n < 176) line[n++] = dig[--nd];
+            fdbg_max[k] = 0.0f;
+        }
+        line[n] = 0;
+        winback_mod_log(line);
+    }
+    fdbg_n = 0;
+}
+
+// Passo 71: the gun shook in 1st person with 2 players only. The Eye comes from the shoulders and the gun
+// from the hand bone, both rebuilt by func_80069D44 in the player's update; any Eye written from bones of
+// another moment (the cameras and the two players' updates run in an order that changes in split screen,
+// and later code can rebuild a player's bones) moves the view against the gun every frame. Now the Eye is
+// written once more right before each view is projected: func_80026A10 sets the view index
+// (D_8016A40F) and calls func_800262FC(dl, view, aspect) (0x80026AAC), which builds that view's
+// projection and look-at from the per-view globals. At its entry the bones are exactly the ones drawn.
+RECOMP_HOOK("func_800262FC") void coop_fps_view_begin(unsigned int dl, int view) {
+    (void)dl;
+    if (view < 0 || view > 1) return;
+    fdbg_ev('P', view);
+    unsigned int pl = U32(PLAYER_PTRS + (unsigned int)view * 4u);
+    if (pl != SLOT0_DATA && pl != SLOT1_DATA) return;
+    int k = (pl == SLOT1_DATA) ? 1 : 0;
+    if (!fps_held[k] || !fps_can_activate(pl, k) || !fps_cam_saved[k]) return;
+    unsigned int cd = fps_cam_data[k];
+    if (cd < 0x80000000u || cd >= 0x80800000u || S16(cd + 0xEC) == 9) return;
+    fps_write_cam(pl, k, cd, view);
+    if (fdbg_on()) {
+        float hx = F32(pl + 0x0D10) - fdbg_eye[k][0];
+        float hy = F32(pl + 0x0D14) - fdbg_eye[k][1];
+        float hz = F32(pl + 0x0D18) - fdbg_eye[k][2];
+        float r[3];
+        r[0] = hx * fdbg_right[k][0] + hz * fdbg_right[k][2];
+        r[1] = hx * fdbg_up[k][0] + hy * fdbg_up[k][1] + hz * fdbg_up[k][2];
+        r[2] = hx * fdbg_fwd[k][0] + hy * fdbg_fwd[k][1] + hz * fdbg_fwd[k][2];
+        if (fdbg_prev_ok[k]) {
+            for (int i = 0; i < 3; i++) {
+                float dd = r[i] - fdbg_prev[k][i];
+                if (dd < 0.0f) dd = -dd;
+                if (dd > fdbg_max[k]) fdbg_max[k] = dd;
+            }
+        }
+        for (int i = 0; i < 3; i++) fdbg_prev[k][i] = r[i];
+        fdbg_prev_ok[k] = 1;
+    }
 }
 
 // Menu input for player k (called at the start of its update); then hides the pad from it.
@@ -1137,6 +1612,7 @@ RECOMP_HOOK("func_80059E5C") void coop_inv_player_begin(unsigned int obj) {
         unsigned int pl = U32(obj + 0x2C);
         if (pl == SLOT1_DATA || pl == SLOT0_DATA) {
             updating_player = (pl == SLOT1_DATA) ? 1 : 0;
+            fdbg_ev('U', updating_player);
             flag15_before = S16(0x8010E0F8);
             inv_pu_entered = inv_enter(inv_slot_of(pl));
             lm_player_begin(pl, inv_slot_of(pl));
@@ -1273,6 +1749,8 @@ RECOMP_HOOK("func_8004C438") void coop_stage_load(void) {
     fps_move_y[0] = fps_move_y[1] = 0.0f;
     fps_walk_amp[0] = fps_walk_amp[1] = 0.0f;
     fps_walk_phase[0] = fps_walk_phase[1] = 0.0f;
+    fps_reset_motion(0);
+    fps_reset_motion(1);
     lm_close_all();
     if (U8(MODE) & 1) {
         U8(PLAYERS) = 1;
@@ -2646,6 +3124,7 @@ RECOMP_HOOK("func_80025F10") void coop_draw_begin(void) {
 }
 
 RECOMP_HOOK_RETURN("func_80025F10") void coop_draw_end(void) {
+    fdbg_flush();
     if (fade_draw_saved >= 0) {
         U8(FADE_LEVEL) = (unsigned char)fade_draw_saved;
         fade_draw_saved = -1;
@@ -4502,6 +4981,9 @@ static void hud_anchor(int a) {
 
 #include "boss_bar.h"
 #include "boss_ai.h"
+
+// Passo 68: the 1st-person crosshair (Passos 65 to 67) was removed at the user's request; the laser
+// sight shows where the shot goes.
 
 RECOMP_PATCH void func_800CF6A8(int player_idx, int x, int y) {
     hud_ws_active = (U8(PLAYERS) == 2) && hud_ws_detect();
