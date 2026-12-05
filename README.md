@@ -11,8 +11,8 @@ Although *WinBack*'s original N64 engine already supports split-screen viewports
 `winback_coop` solves this without rewriting the base game's campaign data. Using [`N64Recomp`](https://github.com/RetroPulse03/WinBackRecomp) runtime hooks (`RECOMP_HOOK`, `RECOMP_HOOK_RETURN`, and `RECOMP_PATCH` in [`src/coop.c`](src/coop.c)), the mod keeps stage loading and game logic running cleanly in Story mode while dynamically coordinating Player 2 (Controller 2), split-screen rendering, enemy targeting, cutscenes, and HUD state every frame.
 
 - **Target Project:** [https://github.com/RetroPulse03/WinBackRecomp](https://github.com/RetroPulse03/WinBackRecomp)
-- **Mod ID / Version:** `winback_coop` (`v0.3.47`, requires `WinBackRecomp >= 0.3.0`)
-- **Latest Release (`.nrm`):** [v0.3.47 Release](https://github.com/albmarques/winback_coopmod/releases/tag/v0.3.47) ([direct download `winback_coop.nrm`](https://github.com/albmarques/winback_coopmod/releases/download/v0.3.47/winback_coop.nrm))
+- **Mod ID / Version:** `winback_coop` (`v0.3.51`, requires `WinBackRecomp >= 0.3.0`)
+- **Latest Release (`.nrm`):** [v0.3.51 Release](https://github.com/albmarques/winback_coopmod/releases/tag/v0.3.51) ([direct download `winback_coop.nrm`](https://github.com/albmarques/winback_coopmod/releases/download/v0.3.51/winback_coop.nrm))
 
 ---
 
@@ -110,6 +110,8 @@ Defined in [`mod.toml`](mod.toml) and configurable from the in-game **Mods** men
 | `radar_rot` | Radar rotation fix | `0`/`90`/`180`/`270 degrees` | `0 degrees` | Extra rotation if the map looks turned. |
 | `radar_mirror` | Radar left/right fix | `Off`, `On` | `Off` | Mirror if left/right look swapped. |
 | `first_person` | First-person mode (D-pad Up) | `On`, `Off` | `On` | D-pad Up toggles a first-person view per player: left stick walks/strafes, right stick aims, A/Z fire, B reloads, C-Up switches weapon. |
+| `fps_walk_anim` | First-person walk animation | `Procedural`, game animation numbers, `Custom` | `Procedural` | How the first-person player walks forward as the partner sees it: legs moved by the mod or one of the game's own animations. |
+| `fps_walk_anim_id` | First-person walk animation (custom) | `1` – `2500` | — | Game animation number used with `Custom` (the `log` option prints the animations being played). |
 | `fps_laser` | First-person laser sight | `On`, `Off` | `On` | Show the laser sight in first person (it shows where the shot goes). |
 | `fps_sens` | First-person aim sensitivity | `Low`, `Medium`, `High`, `Very high` | `Medium` | Right-stick turn speed in first person (holding the stick fully sideways also speeds the turn up). |
 | `fps_invert` | First-person invert Y | `Off`, `On` | `Off` | Invert up/down aim in first person. |
@@ -174,7 +176,7 @@ winback_coop/
 
 You can **either download the pre-compiled release** or **compile the mod from source** (see [Building the Mod](#building-the-mod) below):
 
-1. **Use the pre-compiled release (easiest):** Download `winback_coop.nrm` from the **[GitHub Releases page (v0.3.47)](https://github.com/albmarques/winback_coopmod/releases/tag/v0.3.47)** (or [latest release](https://github.com/albmarques/winback_coopmod/releases/latest)).
+1. **Use the pre-compiled release (easiest):** Download `winback_coop.nrm` from the **[GitHub Releases page (v0.3.51)](https://github.com/albmarques/winback_coopmod/releases/tag/v0.3.51)** (or [latest release](https://github.com/albmarques/winback_coopmod/releases/latest)).
 2. **Or compile from source:** Run [`build.bat`](build.bat) to generate `build/winback_coop.nrm`.
 3. Place `winback_coop.nrm` inside the **`mods/`** folder of your *WinBack Recompiled* installation (for example, `mods/winback_coop.nrm` in the same directory as `WinBackRecompiled.exe`).
 4. Launch the game and configure options in the in-game **Mods** menu (`Select` / `Esc`).
