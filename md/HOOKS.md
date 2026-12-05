@@ -32,6 +32,7 @@ O `RecompModTool` lê a tabela de símbolos em [winback.us.syms.toml](file:///C:
 | `func_800C4EE0` | `0x800C4EE0` (`0xD0`) | `HOOK` / `HOOK_RETURN` | `coop_sky_update_begin` / `coop_sky_update_end` | Redireciona temporariamente `obj + 0x20` e `player + 0x8E` para o jogador externo (`get_outdoor_room`) durante o update da matriz do Sky Dome (`0x01006640`). |
 | `func_800C4FB0` | `0x800C4FB0` (`0x30C`) | `HOOK` / `HOOK_RETURN` | `coop_sky_draw_begin` / `coop_sky_draw_end` | (Testa `drawing_split`.) Recentraliza o domo no jogador do viewport e refaz a matriz (`func_80028740`); redireciona temporariamente `obj + 0x20`, `PLAYER_PTRS[0]` e `player + 0x8E` de acordo com o viewport atual (`0x8016A40F`), desenhando nuvens 2D e Sky Dome 3D apenas nos viewports que enxergam área externa. |
 | `func_800D1E24` | `0x800D1E24` (`0x2A8`) | `HOOK` / `HOOK_RETURN` | `coop_hud_update_begin` / `coop_hud_update_end` | Ativa `MODE = 2` durante o update da HUD para atualizar vida, arma, munição, reload e laser de P1 e P2. |
+| `func_8002A570` | `0x8002A570` (`0x1884`) | `HOOK` + `HOOK_RETURN` | `coop_shot_hit_begin/end` | Colisão do projétil: escala pela dificuldade o `+0x193C` de quem foi atingido (inimigo comum por tiro de jogador, jogador por tiro de inimigo) e avisa a IA Smart/Elite de quem atirou (Passo 75). |
 | `func_800337A8` | `0x800337A8` (`0xB64`) | `HOOK` / `HOOK_RETURN` | `coop_enemy_begin` / `coop_enemy_end` | Troca ponteiros P1/P2 quando P2 está vivo e mais próximo (histerese `0.64`; com `enemy_ai` Smart/Elite usa memória de alvo e vingança) e mantém inimigos visíveis (`~0x100`) nas salas de ambos. Com Smart/Elite também ajusta visão/alcance, encurta pausas, faz olhares extras e o alerta ao esquadrão (`ai_after_update`, antes de desfazer a troca). |
 | `func_800AD9F0` | `0x800AD9F0` (`0x50`) | `HOOK` / `HOOK_RETURN` | `coop_boss_begin` / `coop_boss_end` | Update dos chefes (criados por `func_8002C86C` com `+0x92 == 2`; só roda a lógica `func_800ADCF8` com `D_801390C0[0]` vivo). Mesma troca de alvo P1/P2 e mesma regra de visibilidade dos inimigos comuns (`enemy_begin_common`/`enemy_end_common` com `boss = 1`), sem a IA Smart/Elite. |
 | `func_800CE718` | `0x800CE718` (`0x13C`) | `HOOK` / `HOOK_RETURN` | `coop_ai_look_begin` / `coop_ai_look_end` | Inimigo alertado pelo esquadrão ou atingido: abre o cone de visão `+0x1950` para π durante o teste (a linha de visão continua valendo) e restaura. |
@@ -596,3 +597,24 @@ Histórico: v0.3.8 usou `func_800B8FB0` e v0.3.10 usou `func_800BABFC` (não peg
      - Em `func_80055F6C` (`0x800560B0`, `0x800567D8`) e `func_80069D44` (`0x8006A230`, `0x8006A760`), a instrução `0x46166303` é **`div.s $f12, $f12, $f22`** (divide `+0x0154` por `2.5f` no Torso Osso 8 para pistola `weapon_class == 0`), enquanto os ombros (Ossos 10 e 13) recebem o restante `+0x0154 - (+0x0154 / 2.5) = 0.6 * (+0x0154)`, totalizando **`1.0 * (+0x0154)`** para todas as armas.
      - O sinal de `rotateX` (`func_8004AAD4`) e de `func_800D3C2C` (`0x800D3F84: 0.0 - atan2f(dy, dist_xz)`) define **`+0x0154 < 0` para mirar para cima** e **`+0x0154 > 0` para mirar para baixo** (`F32(player + 0x0154) = -fps_pitch[k]`).
      - Além disso, `func_800588FC` (`0x80058DEC`) e `func_8005DC88` (`0x8005E0D0`) copiam `F32(player + 0x0110)` sobre `F32(player + 0x0064)` quando o analógico está em zero; por isso `fps_apply_aim` atualiza tanto `+0x0064` quanto `+0x0110 = fps_yaw[k]`, e o hook `RECOMP_HOOK_RETURN("func_80052600")` garante que `+0x0064`, `+0x0110`, `+0x0158 = 0` e `+0x0154 = -fps_pitch[k]` sejam aplicados no instante exato antes de `func_80055F6C` rotacionar os alvos de IK dos braços.
+
+## Reforços de inimigos (`src/reinforce.h`, Passo 73)
+| Função | Tipo | Uso |
+|---|---|---|
+| `func_8002C86C` (0x470) | chamada | Cria o inimigo de uma entrada da fase num slot livre; 0 se não houver slot. |
+| `func_800944E0` | (gancho existente, retorno) | `rf_tick`: uma tentativa de reforço por intervalo. |
+| `func_800337A8` | (gancho existente) | `rf_enemy_begin`: marca a entrada como vista e guarda o inimigo atualizado. |
+| `func_8009C2E4` | (gancho existente) | Evento 7 (inimigo morto) de um reforço: `SCRIPT_FLAGS & 2` durante a chamada, para não rodar roteiros. |
+
+## Aliados (investigação, Passo 74 do `COOP_FUNCIONAMENTO.md`)
+| Função | Papel |
+|---|---|
+| `func_800295B4` | Disparo de jogadores e inimigos: cria o projétil (update `func_80029260`, desenho `func_80029464`). |
+| `func_8002A570` | Colisão do projétil: caminho pelo tipo do atirador (`obj+0x34`); processa o acerto pelo tipo do alvo. |
+| `func_8004394C` | Escolhe o personagem atingido: máscara de tipos `>> 16` (jogador `0xA`, inimigo `0x9`), sala de `ROOM_STATE[0]`. |
+| `func_8002C43C` / `func_8002D968` | Destino de movimento do inimigo (`+0x191C/+0x1920`) / destino + curva. |
+| `func_8002C53C` | Troca o estado do inimigo. Estados em `D_80103BF4` (12 aproximar, 13 andar pela rota, 15 corpo a corpo, 6 morte). |
+| `func_80062D00` | Corpo a corpo, só para alvo jogador. |
+| `func_8002C448` | Remoção do inimigo (eventos + `func_800277A4`). |
+| `func_800277A4` | Libera um objeto (personagem: `+0x92 = 0`, sai da lista). |
+| `func_8006B334` / `func_8006B374` | Pega / libera vaga de juntas dinâmicas (8 vagas em `0x801CC710`). |

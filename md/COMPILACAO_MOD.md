@@ -190,6 +190,18 @@ As funções abaixo foram adicionadas nesta fase do mod (menu 1P/2P, painel de m
     { name = "func_8004127C", vram = 0x8004127C, size = 0x2C4 },  # Busca de piso/zona (limites da 1ª pessoa, Passo 67)
 ```
 
+**Reforços de inimigos (Passo 73):**
+
+```toml
+    { name = "func_8002C86C", vram = 0x8002C86C, size = 0x470 },  # Cria o inimigo de uma entrada da fase (chamada)
+```
+
+**Dano de tiro escalado pela dificuldade (Passo 75):**
+
+```toml
+    { name = "func_8002A570", vram = 0x8002A570, size = 0x1884 },  # Colisão do projétil (hook)
+```
+
 Um `winback.us.syms.toml` gerado de novo pelo `tools/regen.sh` do WinBackRecomp já traz todas (e as da lista acima). Nele `func_800337A8` tem `0xB64` (a função termina em `0x8003430C`); listas antigas com `0xBC0` passavam do fim dela.
 
 ---

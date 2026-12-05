@@ -78,6 +78,7 @@ static unsigned char be18_swapped;
 static int e1e0_mode;
 static void lad_event(const char *tag, int a, int b);   // ladder diagnosis (log)
 static void lad_log(const char *tag, const unsigned int *v, int n);
+static void rf_stage_reset(void);   // reinforce.h
 static int hit_room_depth;
 static int hit_diag_lines;
 static int jf_valid;                       // Passo 56 jump follow
@@ -1741,6 +1742,7 @@ RECOMP_HOOK("func_8004C438") void coop_stage_load(void) {
     settle_frames = 0;                            // Passo 56c: check P2's place once play settles
     itemdiag_ready = 0;
     for (int i = 0; i < 8; i++) mg_obj[i] = 0;   // objects are rebuilt on each load
+    rf_stage_reset();                             // reinforcements: new stage, nothing seen yet
     spawn_guard = 90;
     spawn_guard_dist = -1.0f;
     fps_held[0] = fps_held[1] = 0;
@@ -3317,6 +3319,7 @@ RECOMP_HOOK_RETURN("func_800593EC") void coop_p2_model(void) {
 
 // 6. Enemies target nearer living player and stay visible in either player's room.
 #include "enemy_ai.h"
+#include "reinforce.h"
 
 // Bosses use their own update, func_800AD9F0 (set by func_8002C86C for characters with +0x92 == 2):
 // it runs the boss logic (func_800ADCF8) only while D_801390C0[0] (player 1) is alive. The same
@@ -3364,6 +3367,7 @@ static int boss_pick_target(unsigned int e, float d0, float d1) {
 }
 
 RECOMP_HOOK("func_800337A8") void coop_enemy_begin(unsigned int obj) {
+    rf_enemy_begin(U32(obj + 0x2C));
     enemy_begin_common(obj, 0);
 }
 
@@ -3462,6 +3466,7 @@ static void enemy_begin_common(unsigned int obj, int boss) {
 static void enemy_end_common(void);
 
 RECOMP_HOOK_RETURN("func_800337A8") void coop_enemy_end(void) {
+    rf_cur = 0;
     enemy_end_common();
 }
 
@@ -3579,8 +3584,72 @@ static int dmg_scale(unsigned int target, int loss, int pct) {
     return out;
 }
 
+// Passo 75: shots never go through func_80057BB4. The projectile's collision, func_8002A570,
+// writes the damage in the target's +0x193C (enemy: damage | 0x80, applied by its update through
+// func_800CAF94; player: damage, applied by the hit reaction func_8005F21C), so the difficulty
+// scale and the Smart/Elite revenge are done here: +0x193C of the 8 characters is noted before
+// the call and any one that changed was hit by this projectile.
+static unsigned char shot_dmg_before[8];
+static unsigned int shot_owner;             // shooter's character data (0 = not tracked)
+
+static int shot_player_idx(unsigned int d) {
+    return d == SLOT0_DATA ? 0 : (d == SLOT1_DATA ? 1 : -1);
+}
+
+// Scales a +0x193C value. Enemies: func_800CAF94 takes the amount from the low 7 bits and uses
+// bit 0x80 as a flag, which is kept as it was. Players: the plain amount.
+static void shot_scale_hit(unsigned int c, int enemy, int pct) {
+    unsigned int v = U8(c + 0x193C);
+    int amount = enemy ? (int)(v & 0x7F) : (int)v;
+    if (amount <= 0) return;
+    int out = dmg_scale(c, amount, pct);
+    if (enemy) {
+        if (out > 0x7F) out = 0x7F;
+        U8(c + 0x193C) = (unsigned char)((v & 0x80) | (unsigned int)out);
+    } else {
+        if (out < 1) out = 1;                 // a hit on a player always hurts a little
+        if (out > 0xFF) out = 0xFF;
+        U8(c + 0x193C) = (unsigned char)out;
+    }
+}
+
+RECOMP_HOOK("func_8002A570") void coop_shot_hit_begin(unsigned int bullet) {
+    shot_owner = 0;
+    if (!coop_story_session()) return;
+    unsigned int owner_obj = U32(bullet + 0x20);
+    if (owner_obj < 0x80000000u || owner_obj >= 0x80800000u) return;
+    unsigned int d = U32(owner_obj + 0x2C);
+    if (d < 0x80000000u || d >= 0x80800000u) return;
+    shot_owner = d;
+    for (int s = 0; s < 8; s++) shot_dmg_before[s] = U8(CHAR_SLOTS + (unsigned int)s * CHAR_SLOT_SZ + 0x193C);
+}
+
+RECOMP_HOOK_RETURN("func_8002A570") void coop_shot_hit_end(void) {
+    unsigned int d = shot_owner;
+    shot_owner = 0;
+    if (d == 0) return;
+    int k = shot_player_idx(d);
+    int diff = coop_difficulty();
+    for (int s = 0; s < 8; s++) {
+        unsigned int c = CHAR_SLOTS + (unsigned int)s * CHAR_SLOT_SZ;
+        if (U8(c + 0x193C) == shot_dmg_before[s] || U16(c + 0x92) == 0 || c == d) continue;
+        int target_k = shot_player_idx(c);
+        if (target_k >= 0) {
+            // A player hit by an enemy's shot.
+            if (k < 0 && diff != 0) shot_scale_hit(c, 0, diff_enemy_dealt[diff]);
+        } else if (U16(c + 0x92) == 4 && k >= 0) {
+            // A common enemy hit by a player's shot (bosses have their own rules, boss_ai.h).
+            if (diff != 0) shot_scale_hit(c, 1, diff_enemy_taken[diff]);
+            ai_on_enemy_hit(c, k);
+        }
+    }
+}
+
+static unsigned char dmg_enemy_before;      // +0x193C of a common enemy before func_80057BB4
+
 RECOMP_HOOK("func_80057BB4") void coop_damage_begin(int dmg, unsigned int target, int attacker_idx) {
     (void)dmg;
+    dmg_enemy_before = (target >= 0x80000000u && target < 0x80800000u) ? U8(target + 0x193C) : 0;
     if (!ff_applying && target >= 0x80000000u && target < 0x80800000u) {
         ai_on_enemy_hit(target, attacker_idx);
     }
@@ -3598,6 +3667,12 @@ RECOMP_HOOK("func_80057BB4") void coop_damage_begin(int dmg, unsigned int target
 }
 
 RECOMP_HOOK_RETURN("func_80057BB4") void coop_damage_end(void) {
+    // A common enemy only gets +0x193C here (its update takes the life): scale that amount.
+    if (dmg_target != 0 && U16(dmg_target + 0x92) == 4 && U8(dmg_target + 0x193C) != dmg_enemy_before) {
+        unsigned int t = dmg_target;
+        dmg_target = 0;
+        shot_scale_hit(t, 1, diff_enemy_taken[coop_difficulty()]);
+    }
     if (dmg_target != 0) {
         unsigned int t = dmg_target;
         dmg_target = 0;
@@ -4051,6 +4126,7 @@ RECOMP_HOOK("func_800944E0") void coop_event_mgr_begin(void) {
 }
 
 RECOMP_HOOK_RETURN("func_800944E0") void coop_event_mgr_end(void) {
+    rf_tick();
     if (evt_mgr_saved) {
         U16(BTN_NEW_P1) = evt_saved_new_p1;
         U16(BTN_MASK_P1) = evt_saved_mask_p1;
@@ -4066,6 +4142,7 @@ RECOMP_HOOK_RETURN("func_800944E0") void coop_event_mgr_end(void) {
 
 RECOMP_HOOK("func_8009C2E4") void coop_event_dispatch_begin(int type, int val) {
     c2e4_swapped = 0;
+    rf_dispatch_begin(type);
     lad_event("c2e4", type, val);
     if (!coop_story_session() || in_cutscene) {
         return;
@@ -4100,6 +4177,7 @@ RECOMP_HOOK("func_8009C2E4") void coop_event_dispatch_begin(int type, int val) {
 }
 
 RECOMP_HOOK_RETURN("func_8009C2E4") void coop_event_dispatch_end(void) {
+    rf_dispatch_end();
     if (c2e4_swapped) {
         if (!in_cutscene) {
             ensure_normal_player_order();

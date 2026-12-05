@@ -1366,3 +1366,110 @@ if (U16(0x8010AC4A) == 0 && !in_cutscene && cam_mode != 9 && fps_should_override
 - **Verificado:** `func_800262FC` lê o `Eye`/`LookAt` de cada vista exatamente nos globais que `fps_write_cam` escreve (`0x8015D6D8`, `0x801B0CE8`, `0x80178FB0`, `0x80158748`, `0x8015D268`, `0x801C3808`, `+vista·4`), com up `(0,1,0)`. As matrizes dos ossos ficam num buffer fixo do jogador (`+0x1008`, convertidas de `+0x13F8` por `func_8004B6B8` a cada desenho), iguais nas duas vistas. `func_80069D44` (ossos) é chamada de 12 lugares (`0x80033DE8`, `0x80053DBC`, `0x8005A4BC`, `0x800623EC`, scripts `0x8009Cxxx..0x8009Fxxx`, `0x800AEF90`, `0x800CBA4C`, ...).
 - **Diagnóstico (opção `log`, só com alguém em 1ª pessoa):** a cada 30 quadros, `coop: fpsdbg <eventos do quadro> | jit <P1> <P2>`. Eventos em ordem: `U<k>` update do jogador, `B<k>` ossos montados, `C<k>` câmera, `P<vista>` projeção da vista, `D<k>` desenho do jogador. `jit` = maior variação (x100) de um quadro para o outro da mão da arma (osso 14, `+0x0D10`) vista do olho da 1ª pessoa. Parado, `jit` deve ficar perto de 0; se for alto, a mão se mexe em relação ao olho; se `B` aparecer duas vezes para o mesmo jogador, os ossos são refeitos fora do update.
 - **Símbolo novo:** `func_80069D44` (`0x7C4`).
+
+## Passo 73: reforços de inimigos (opção `reinforcements`, v0.3.49, `src/reinforce.h`)
+
+- **Pedido:** opção para inimigos novos aparecerem "do nada".
+- **Como o jogo cria inimigos (ROM):**
+  - Tabela de entradas da fase em `0x80158904`, 22 bytes cada: `+0` x, `+2` y, `+4` z, `+6` direção (s16), `+8` marcador de piso (sala = `func_8003CB80(marcador)`), `+0xA` tipo (índice em `0x801BED70`, 24 bytes; `+0xC` modelo, `+0xD` arma), `+0xB` vida, `+0xC` grupo, `+0xE..+0x11` flags de comportamento (vão para `+0x1958`; `0x20` = roteiro), `+0x12` drop (`+0x18AC`; `0xFF` = nenhum, `0x800B30F4`).
+  - Faixa da fase: tabela de 6 bytes em `0x801588E6` (`s16` chave == `S16(0x8016A4EA)`, `u16` primeira, `u16` quantidade), lida por `func_8005208C`.
+  - `func_8002C86C(entrada)` monta o inimigo inteiro num slot livre (`+0x92 == 0`, `func_80027A38(0)`) na posição da entrada (`func_80051B94`); devolve 0 sem slot livre. O inimigo guarda a entrada em `+0x176A`. Só é chamada por `func_80034420(grupo, modo)`, que o objeto de `func_80034364` (update `0x8003463C`) roda quando chega um evento de tipo 2 (`func_8004DF54`).
+  - `func_80034310(entrada)`: 1 se algum slot 1..7 tem objeto `+0x34 == 2` dessa entrada.
+  - Morte (`0x8002E3DC..0x8002E3EC`): `func_8005196C(e, entrada)` (se `+0x193F & 0x20 == 0`) e `func_8009C2E4(7, +0x1766)`, o evento "inimigo morto" do grupo, que pode rodar roteiros da fase. `func_8009C2E4` sai logo se `SCRIPT_FLAGS (0x8010E0F4) & 2`.
+- **O que o mod faz** (a cada quadro de lógica, no fim de `func_800944E0`, só em jogo normal fora de cena):
+  - marca as entradas que já apareceram na fase (no update de cada inimigo, `coop_enemy_begin`); zera na carga da fase;
+  - a cada ~40 s (Few) / ~20 s (Many) / ~10 s (Horde), se há menos de 3/4/5 inimigos vivos e sobram mais de 2/2/1 slots livres, sorteia três coisas entre as entradas da fase sem roteiro e que não são chefe (modelo `0x2B..0x36`):
+    - **lugar:** a posição de uma entrada já vista (viva ou morta), numa sala onde há um jogador vivo, a mais de 600 e a menos de 3000 de algum jogador e fora da vista de todos (linha livre `func_80044928` da cabeça `+0xCD4` até o ponto + 150 = visto);
+    - **tipo (opção `reinforcement_kind`; `Same` usa o tipo do próprio registro):** um tipo (`+0xA`) usado por qualquer entrada livre da fase cujo modelo está na lista de modelos carregados `0x8011D4E0` (bytes até `0xFF`, a lista que `func_8004D570`/`func_8004D5D0` consultam; fora dela `func_800A8B10` usaria buffers de outro modelo);
+    - **registro:** uma entrada já vista e morta agora; o inimigo novo fica com esse `+0x176A`, então os nascimentos da própria fase continuam com os registros deles;
+  - empresta ao registro, só durante a chamada a `func_8002C86C`, os bytes `+0..+9` do lugar e o tipo sorteado, e devolve os 22 bytes depois;
+  - tira o drop (`+0x18AC = 0xFF`, sem farm de munição), troca o id de ator (`+0x18CC = 0xFD`, nenhuma cena pega o reforço como personagem) e dá o alerta de esquadrão da IA Smart/Elite (olha em volta);
+  - quando um reforço morre, liga `SCRIPT_FLAGS & 2` durante o `func_8009C2E4(7, ...)` dele, para portas/cenas ligadas à morte do grupo não rodarem de novo.
+- **Log:** `coop: lad rf_spawn <registro> <lugar> <tipo> <modelo> <slot> <vivos>` e `coop: lad rf_death_event_blocked <entrada> <grupo>`.
+- **A testar:** se algum tipo sorteado é um personagem que não é inimigo (refém, civil): anote o `<tipo>` do log para excluir; slots: confirmado na ROM (Passo 74.5) que o corpo do inimigo é removido no fim do estado de morte (`0x8002E514` → `func_8002C448` → `func_800277A4`), liberando o slot. Funciona também no 1 PLAYER.
+- **Símbolo novo:** `func_8002C86C` (`0x470`).
+
+## Passo 74: aliados controlados pelo jogo (investigação completa)
+
+- **Pedido:** de vez em quando um aliado (um Engineer) aparece para ajudar; opcional.
+- **Conclusão:** dá para fazer reaproveitando a IA dos inimigos. O aliado é criado como inimigo (`func_8002C86C`), continua sendo "inimigo" para o jogo (objeto tipo 2, classe `+0x92 = 4`, update `func_800337A8`) e o mod muda só alguns valores durante chamadas específicas. Abaixo, tudo que foi lido na ROM para isso e o que cada parte exige.
+
+### 74.1 Tipos e classes de personagem
+- **Tipo do objeto** (`obj + 0x34`): 1 = jogador, 2 = inimigo (posto por `func_8002C86C`), 8 = outros alvos, `0x40` = projétil. Há 98 testes desse campo na ROM; vários estão em funções de movimento/animação compartilhadas (`func_800532CC`, `func_80054178`, `func_80055F6C`, `func_80057810`, `func_8003FCE4`, `func_80053DF0`), que seguem caminhos de jogador quando o tipo é 1. Por isso o aliado **não** pode ser tipo 1 o tempo todo.
+- **Classe** (`dados + 0x92`, também "em uso"): 0 = livre, 1 = jogador, 2 = chefe, 4 = inimigo comum (`func_80051B94`: modelos `0x2B..0x36` → 2, o resto → 4).
+
+### 74.2 Tiro e acerto
+- Jogadores e inimigos atiram por `func_800295B4(obj_atirador, boca x, y, z, ...)` (inimigo: `func_800AF7D0`, `0x800AF9C8..0x800AFA40`, tabela de salto por arma; jogador: `0x8005E6D0..`). Ela cria o projétil (`func_80027470(1, 4, 0x80)`, dono em `+0x20`, update `func_80029260`, desenho `func_80029464`).
+- `func_80029260`: na História apaga o projétil se `PLAYER_PTRS[0]` está morto (causa antiga dos "tiros somem com o P1 morto"; vale também para o aliado) e se o dono é tipo 1/2 e está morto (`+0xF4 & 0x400`). A colisão é `func_8002A570(projétil)`.
+- `func_8002A570` escolhe o caminho pelo **tipo do atirador** e chama `func_8004394C(atirador, ..., máscara)`; um alvo só conta se `(alvo_obj + 0x34) & (máscara >> 16)`:
+  - atirador tipo 1: `0xA0000` na História (`0x90000` no Versus) → acerta tipos 2 e 8;
+  - atirador tipo 2: `0x90000` → acerta tipos 1 e 8 (**inimigo não acerta inimigo**);
+  - outros (`+0x132 == 0xFF`): `0xB0000` → tipos 1, 2 e 8.
+- Em `func_8004394C`, na História, só contam alvos na sala/subsala de `ROOM_STATE[0]` (`0x8016A410/12`); o próprio atirador é pulado; com o bit 0 da máscara ligado o alvo também precisaria de `+0x92 & 1`, mas os tiros passam `0x90000`/`0xA0000`/`0xB0000` (bit 0 desligado), então esse teste não vale para eles.
+- **Processamento do acerto** (`0x8002B1DC..`), pelo **tipo do alvo**:
+  - alvo tipo 1 (jogador): `+0x1944` = projétil do dono, `+0x193C` = dano (tabela `0x80103B60` pelo tipo de bala, ajustado pela dificuldade `0x80158760`), `+0x193D` = `+0x90` do atirador, `+0x193E` = arma; lido pelo update do jogador (`0x8005A13C`, `0x8005F410`);
+  - alvo com `+0x92 == 2` (chefe): caminho próprio (`0x8002B3F0`);
+  - outros (inimigo): `+0x193C` = dano | `0x80`; o update do inimigo (`0x800340E0`) chama `func_800CAF94(e, dano)`, `func_800CE460` e o evento `0x12` (atingido).
+- **Técnica para o aliado:**
+  - tiro do aliado: durante `func_8002A570` de um projétil cujo dono é o aliado, tipo do objeto do aliado = 1 (caminho do jogador, acerta inimigos, não acerta jogadores) e `ROOM_STATE[0]` = sala do aliado (no gancho já existente `coop_hit_room_begin`, `func_8004394C`);
+  - tiro contra o aliado: durante `func_8004394C` de um projétil de inimigo, tipo do aliado = 1 (entra na máscara 9) e volta a 2 **no retorno de `func_8004394C`**, antes do processamento do acerto, para cair no caminho de inimigo (`+0x193C |= 0x80`) e o aliado levar dano/reagir/morrer como inimigo; `ROOM_STATE[0]` = sala do aliado quando esse inimigo está mirando nele.
+- Dano direto `func_80057BB4(dano, alvo, índice_atacante)`: com `CUTSCENE_FLAG` e alvo `+0x92 == 1` não faz nada; alvo `+0x92 == 4` só marca `+0x193C = dano` e `+0x1796 |= 0x200` (o update aplica); alvo jogador: `+0x88 = 0x4000`, `+0x174D = 30`, e na História `vida -= dano` e sai (as contagens por atacante são do Versus).
+
+### 74.3 Mirar e andar (IA reaproveitada)
+- A IA do inimigo só olha `PLAYER_PTRS[0]` (`0x801390C0`). Trocar esse ponteiro durante o update do aliado faz ele perseguir/mirar/atirar em outro personagem. Procurado: nenhum código da IA indexa tabelas pelo `+0x90` do alvo vindo de `PLAYER_PTRS[0]` (único caso, `0x800A0B14`, é de câmera de cena). As funções leem do alvo posição, cabeça `+0xCD4`, vida, sala, `+0x88`, `+0x16EC`: campos que todo personagem tem.
+- Estados (`D_80103BF4`, 8 bytes: ponteiro, flags; 46 entradas, nulas em 16, 28, 32): 0 parado, 3 mirar, 4 atirar, 5, 6 morte (no fim `func_8002C448`), 12 aproximar, 13 andar pela rota, 14 patrulha, 15 corpo a corpo, 17, 18 reação, 20, 22, 23 virar, ...
+- **Ir até um ponto:** `func_8002C43C(e, x, z)` grava o destino em `+0x191C/+0x1920`; `func_8002D968(e, x, z)` grava e calcula a curva (`+0x120`, `+0x174E = 6`). O estado **12** (`func_8002D3AC`) copia a posição de `PLAYER_PTRS[0]` para o destino, planeja a rota (`func_8002D010` → nós `func_800AC96C`, `+0x18B4..`, `+0x18C5`) e passa ao **13** (`func_80030344`), que anda até o destino e termina no 20. Troca de estado: `func_8002C53C(e, estado)`.
+- **Seguir um jogador:** durante o update do aliado, `PLAYER_PTRS[0]` = jogador a seguir, estado 12 e `+0x1958 |= 0x80` (com esse bit a percepção não reage, `func_800CE4B4`), senão ele "avistaria" o jogador e miraria nele. **Combater:** `PLAYER_PTRS[0]` = inimigo vivo mais perto na sala dele, `+0x1958 &= ~0x80`.
+- **Corpo a corpo:** o estado 15 (`func_8002DBBC`) ataca quando o alvo está a menos de 120/200, tem `+0x88 & 0x1000` e não está nas ações 19/5/15, chamando `func_80062D00(atacante, alvo, 30/60)`, feita para alvo jogador (grava ação de jogador em `alvo + 0x16EC`, tira vida direto, indexa tabelas por `+0x90`). Bloquear nos dois sentidos: durante o update do aliado apagar `+0x88 & 0x1000` do inimigo-alvo; durante o update de um inimigo que mira o aliado apagar o do aliado (inimigos nascem com `+0x88 = 0x1000`, `0x8002C98C`).
+
+### 74.4 Eventos que o aliado não pode disparar
+- Percepção (`func_800CE854`) despacha `func_8009C2E4(0x10 avistou / 0x11 / 0x15 barulho / 0x1C, id)` com `id = +0x1765` (tipo `+0xB`); o update despacha `0x12` (atingido); a morte, `7` (grupo `+0x1766`). Esses eventos podem rodar roteiros (alarmes, portas). Bloqueio: `SCRIPT_FLAGS & 2` durante qualquer `func_8009C2E4` chamado dentro do update do aliado (mesma técnica dos reforços).
+- Remoção `func_8002C448(e)`: `func_8009985C(+0x1765, 1)`, evento tipo 2 do grupo se `+0x193F & 0x20` (renascer o grupo), `func_8005196C(e, entrada)`, `func_800277A4(obj)` e `func_80099C98(0xF, +0x1765)`. Para o aliado: `+0x1765 = 0xFE`, `+0x193F &= ~0x20`, `+0x195C = 0xFF`, ou removê-lo pelo mod.
+- O grupo `+0x1766` só é lido para o evento 7 (`0x8002E3E8`, `0x800AF724`): aliado vivo não trava contagens da fase.
+
+### 74.5 Criar e remover
+- Criar: `func_8002C86C(entrada)` com uma entrada emprestada (como nos reforços), depois ajustar os campos do aliado.
+- Remover sem eventos: `func_800277A4(obj)` (personagens: `+0x92 = 0`, `+0x1740 = 0`, tira da lista `D_801788F0`, libera o objeto). Corpos de inimigos são removidos sozinhos no fim do estado 6 (`0x8002E514` → `func_8002C448`), então os slots voltam a ficar livres (confirma que os reforços não esgotam os slots).
+- **Juntas dinâmicas** (modelos `>= 0x23`, Engineer `0x3A`): pool de 8 vagas em `0x801CC710` (`0xC48` bytes, dono em `+0`); `func_8006B334` pega a primeira livre (`+0x179B`), só `func_8006B374` libera. A morte normal não libera (soldados comuns têm modelo `< 0x23` e não usam). O aliado precisa liberar a vaga ao sair.
+
+### 74.6 Modelo Engineer
+- `func_800A8B10`: tabela de partes por modelo (`0x8010953C + modelo*4`), LOD, e buffers: `func_8004D570(modelo)` procura na lista de modelos da fase `0x8011D4E0`; fora dela devolve 0 se `U8(0x8010D59C) == 0x22` (Jean-Luc), senão -1 (buffers de `0x80138EEC..F4`). O Engineer não está na lista: o aliado precisa dos buffers dele copiados depois (como `coop_p2_model`/`restore_engineer_model` fazem para o P2): com o P2 Engineer, os buffers já descompactados em `0x806EE400` (slot `0x37`) podem ser compartilhados; sem ele, `func_8004D6E8(aliado, 0x37)` descompacta. Juntas: `func_8006B374` + `func_8006B3B8` + `func_8006B564` depois de trocar `+0x16F5`.
+- Animações: as tabelas de animação são as mesmas para os modelos humanos (o Engineer usa as do jogador); a arma vem do tipo (`+0x1758`, osso 15).
+
+### 74.7 O que o mod precisa ajustar
+- Mira automática `func_80058438` e chute `func_800AB594`: pulam só `+0x92 == 0`, o próprio e mortos (e times do Versus). Câmera do botão Y `func_8003A054/6EC`: bits `+0xFC`. Esconder o aliado nessas chamadas como já é feito com o parceiro.
+- Ganchos de inimigo do mod: `enemy_begin_common`/`enemy_end_common` (troca P1/P2), `enemy_ai` (alerta de esquadrão, vingança) e os reforços (contagem de vivos) precisam ignorar o aliado.
+- Visibilidade nas vistas: a regra do mod (limpar `+0xF4 & 0x100` na sala de qualquer jogador) serve para o aliado.
+- Sem solução simples: tiros do aliado somem quando o P1 está morto (`func_80029260`); acertos do aliado podem contar nas estatísticas de tiro do jogador (caminho tipo 1).
+- Símbolos novos: `func_8002A570`, `func_8002C43C`, `func_8002C53C`, `func_800277A4`, `func_8006B374`/`func_8006B3B8`/`func_8006B564` (já existentes), `func_8004D6E8` (já existente).
+
+### 74.8 Mais achados (update do inimigo, reação, rotas, despawn)
+- **Update do inimigo** (`func_800337A8`) lê `PLAYER_PTRS[0]` no começo (`0x800337D4`) e o usa para:
+  - culling: `+0xF4 |= 0x100` se a sala do inimigo não é a do "jogador 1" nem a subsala de `ROOM_STATE[0]` (`0x800339E4..0x80033A10`); o mod já limpa no fim do update para a sala de qualquer jogador (vale para o aliado);
+  - percepção só com ele vivo (`0x800341EC`) e com `D_80134710 == 0` (se não for 0, todos os inimigos vão para o estado 6, `0x80033C48`).
+- **Despawn ao sair da sala** (`0x80033C6C..0x80033CBC`): se a sala do inimigo é `D_80103D74`, `+0x1940 = 3`; quando o contador chega a 0 e o inimigo não está na sala/subsala de `ROOM_STATE[0]`, ele vai para o estado 6 com `+0xFC |= 0x20000000` (removido sem evento de morte, `0x8002C4B4`). `D_80103D74` é escrito pela tarefa do spawner (`0x8003463C`): `D_80103D72` guarda a subsala anterior do P1, e quando ela deixa de ser a sala/subsala atual vira `D_80103D74` (sala deixada para trás). **O aliado precisa de `+0x1940 = 0` a cada quadro**, senão some ao seguir um jogador para outra sala (ou ao ficar com o P2 longe do P1). O mesmo vale para inimigos/reforços na sala do P2.
+- **Reação de inimigo atingido** (`func_800CAF94`, chamada em `0x800340EC` com `+0x193C`): sangue (`func_8002BE5C`), barulho tipo 3 na posição dele (`func_800C7718`; tabela de barulhos `0x80185F50`, 16 bytes; inimigos que ouvem um barulho tipo 3 vão até `PLAYER_PTRS[0]`, `func_800CE364`), `+1` em `0x801587E2` (estatística da História, conta acertos do aliado também) e estado 1. **Não vira para quem atirou**: inimigos só revidam no aliado se o mod trocar o alvo deles.
+- **Rotas** (`func_800AC96C`): andam pela malha de piso: `+0x17D8` aresta atual; arestas `0x80144E60` (40 bytes; `+8/+0xA` vértices, `+0xC` zona); vértices `0x801C4110` (`s16 x, z`, 8 bytes); zonas `0x801D41D0` (60 bytes, flags `+6`); próximo ponto em `+0x18B4..+0x18BC`. Passa por onde o piso liga; portas fechadas não. Para o aliado: se ficar longe do jogador e fora da vista dos dois, reposicionar perto dele (mesma checagem de vista dos reforços).
+- **Prioridade dos riscos para o protótipo:** (1) despawn `+0x1940`; (2) eventos (`SCRIPT_FLAGS & 2` no update do aliado); (3) corpo a corpo (`+0x88 & 0x1000`); (4) troca de tipo só na colisão; (5) buffers do Engineer e vaga de juntas; (6) mira/câmera/chute dos jogadores; (7) ganchos do mod ignorando o aliado.
+
+### 74.9 Modelo no update, arma e pontos do mod a mudar
+- **`func_800A8B10` no update do inimigo** (`0x80033820..0x80033848`): só roda quando `+0x18CD & 2`, e o bit é apagado na hora (também liga o bit 0 de `0x8016A494`). `func_8002C86C` só liga esse bit (`+0x18CD = 3`, `+0x18CE = 1`) quando nasce durante cena (`STATE & 8`, `0x8002C8C0`). O aliado deve nascer fora de cena; se uma cena ligar o bit, o mod precisa repor os buffers do Engineer depois (como `coop_a8b10_*` faz com o P2).
+- **Morte forçada:** no começo do update, `+0xFC & 0x800000` zera a vida (`0x800337E8..0x8003381C`).
+- **Arma do inimigo:** `func_800AF7D0` desvia por `+0x1758` (13 casos, tabela `0x8011A240`), cada um chamando `func_800295B4` com dano/tipo de bala próprios (ou `func_80094B40` para o foguete). O aliado usa a arma do tipo da entrada emprestada; escolher um tipo de soldado com arma de fogo.
+- **Pontos do mod que percorrem personagens** e precisam saber do aliado: `enemy_begin_common`/`enemy_end_common` (troca P1/P2), `enemy_ai.h` (`ai_pick_target`, o alerta de esquadrão percorre os 8 slots, perto da linha 199), `coop_hit_room_begin` (sala do tiro), `coop_lockon_*`/`coop_kick_*`/`cam_target_hide_other` (esconder o aliado), `coop_a8b10_*` e `restore_engineer_model` (buffers), `fps_step_clear` (lista `D_801788F0`, o aliado conta como obstáculo, o que está certo), `reinforce.h` (contagem de vivos e eventos).
+
+## Passo 75: a dificuldade e a "vingança" da IA não pegam tiros (achado na pesquisa dos aliados)
+
+- **Achado (ROM):** dano de tiro não passa por `func_80057BB4`, onde o mod faz a escala da opção `difficulty` (`coop_damage_begin/end`) e avisa a IA Smart/Elite de quem acertou (`ai_on_enemy_hit`, vingança):
+  - tiro em inimigo: `func_8002A570` grava `+0x193C = dano | 0x80` (`0x8002B5C4..0x8002B5E4`); o update do inimigo chama `func_800CAF94(e, dano)` (`0x800340EC`), que tira a vida em `0x800CB108`;
+  - tiro em jogador: `func_8002A570` grava `+0x193C`/`+0x193D` (`0x8002B358..0x8002B3E0`); a reação do jogador `func_8005F21C` tira a vida na História em `0x8005F688`.
+  - `func_80057BB4` só é chamada por `0x8003FFB4` (colisão de caixas/portas `func_8003FCE4`), `func_80057E74` (chamada por `0x800C54E0`), `0x80057F34` (zona de queda/morte), `0x800A7D8C`, `0x800B976C` (tiro de NPC `func_800B8FB0`) e `0x800D5278` (armadilha de laser).
+- **Consequência provável:** em Hard/Brutal os inimigos levam e causam o dano normal dos tiros (a escala só vale para explosões, armadilhas e similares) e a vingança do `enemy_ai` quase nunca dispara. **A confirmar no jogo** (com `difficulty = Brutal`, contar quantos tiros de pistola um soldado aguenta comparado com `Normal`).
+- **Correção (v0.3.50):**
+  - `coop_shot_hit_begin/end` (gancho em `func_8002A570`): antes da colisão anota o `+0x193C` dos 8 personagens e o dono do projétil (`U32(U32(projétil + 0x20) + 0x2C)`); no retorno, quem mudou foi atingido por esse projétil:
+    - jogador atingido por tiro de inimigo: `+0x193C` escalado por `diff_enemy_dealt` (130/160%, mínimo 1);
+    - inimigo comum (`+0x92 == 4`) atingido por tiro de jogador: os 7 bits baixos escalados por `diff_enemy_taken` (70/50%), bit `0x80` preservado, e `ai_on_enemy_hit(inimigo, jogador)` (vingança do Smart/Elite);
+    - chefes ficam com as regras do `boss_ai.h`; o resto de cada divisão fica guardado (`dmg_scale`).
+  - `coop_damage_begin/end` (`func_80057BB4`): num inimigo comum essa função só grava `+0x193C` (o update tira a vida), então a perda medida era sempre 0 e explosões/armadilhas também não eram escaladas; agora o `+0x193C` novo é escalado do mesmo jeito.
+  - Símbolo novo: `func_8002A570` (`0x1884`).
+- **A testar:** com `difficulty = Brutal`, um soldado deve aguentar cerca do dobro de tiros de pistola e os tiros dos inimigos devem tirar mais vida que em `Normal`; com `enemy_ai = Smart` e `log`, `coop: ai switch` deve aparecer quando o outro jogador atira num inimigo.

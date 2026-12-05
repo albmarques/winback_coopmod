@@ -2,7 +2,7 @@
 
 [manifest]
 id = "winback_coop"
-version = "0.3.48"
+version = "0.3.50"
 display_name = "Story Co-op"
 description = "Two-player Story co-op (controller 2) in the game's two-view split screen. Includes the two-player Death Match HUD, Engineer (model 58) for player 2, enemies that see and attack the nearer living player and stay visible in either player's room, and optional friendly fire. Also shows a partner radar in the lower right of each view. Revive is not done yet."
 short_description = "Two-player Story co-op (split screen, HUD, Engineer P2, enemy AI)."
@@ -79,6 +79,22 @@ description = "Co-op only (needs 'Enemies target nearer player' On). Smart: enem
 type = "Enum"
 options = [ "Original", "Smart", "Elite" ]
 default = "Smart"
+
+[[manifest.config_options]]
+id = "reinforcements"
+name = "Enemy reinforcements"
+description = "New enemies of random kinds used in this stage appear now and then, in a room where a player is, out of everyone's sight and not too close. They drop no items and their death does not run the stage's events again. Never bosses or scripted enemies. Few: a try every ~40 s, at most 3 enemies alive. Many: ~20 s, 4. Horde: ~10 s, 5. Off: the game's own enemies only."
+type = "Enum"
+options = [ "Off", "Few", "Many", "Horde" ]
+default = "Off"
+
+[[manifest.config_options]]
+id = "reinforcement_kind"
+name = "Reinforcement kind"
+description = "Varied: each reinforcement is a random kind of enemy used in this stage (model, weapon and behaviour). Same: it comes back as the kind of an enemy already killed here."
+type = "Enum"
+options = [ "Varied", "Same" ]
+default = "Varied"
 
 [[manifest.config_options]]
 id = "ladder_fade"
