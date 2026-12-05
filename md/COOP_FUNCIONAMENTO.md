@@ -1473,3 +1473,19 @@ if (U16(0x8010AC4A) == 0 && !in_cutscene && cam_mode != 9 && fps_should_override
   - `coop_damage_begin/end` (`func_80057BB4`): num inimigo comum essa função só grava `+0x193C` (o update tira a vida), então a perda medida era sempre 0 e explosões/armadilhas também não eram escaladas; agora o `+0x193C` novo é escalado do mesmo jeito.
   - Símbolo novo: `func_8002A570` (`0x1884`).
 - **A testar:** com `difficulty = Brutal`, um soldado deve aguentar cerca do dobro de tiros de pistola e os tiros dos inimigos devem tirar mais vida que em `Normal`; com `enemy_ai = Smart` e `log`, `coop: ai switch` deve aparecer quando o outro jogador atira num inimigo.
+
+## Passo 76: vida do P1 passando para o P2 depois da morte (v0.3.51)
+
+- **Relato:** quando um jogador morre, a vida do P1 passa para o P2.
+- **Como o jogo guarda a vida (ROM):**
+  - `func_800518D4(jogador)` grava vida (`+0x176B`), arma (`+0x1758`) e pentes (`+0x1767`, `+0x174F`, `+0x1763`) em valores **únicos** (`0x80158762`, `0x801587D0..D3`); `func_80051914(jogador)` faz o contrário.
+  - Quem grava: o checkpoint (`func_8009C8E0` → `func_800923F0(0x80158760)`, que usa `D_801390C0[0]`), a troca de mapa por script (`0x8009B1A0`, também `D_801390C0[0]`), a ação em porta (`0x800A9878`, o jogador que agiu) e `0x800603E8`.
+  - O checkpoint copia o bloco da História (`0x80158760`, `0x12E0` bytes) para `0x8011E350` (e `0x80137990` → `0x8011DAB0`); o continue (`func_8009C998`) copia de volta e liga `0x8016A4BF = 1`.
+  - Na criação de cada jogador (`func_800593EC`, `0x80059590..0x800596DC`): com `0x8016A4BF == 1` (continue) ou numa troca de mapa (`0x8016A418 != 0`) o jogo chama `func_80051914`, ou seja, **os dois jogadores recebem o mesmo valor**; numa fase nova, vida 100.
+- **Causa:** depois da morte vem o continue, e os dois voltavam com a vida que o P1 tinha no checkpoint. Se o checkpoint rodou num evento do P2 (com o P2 trocado como jogador 1), era a vida do P2 que ia para os dois. O Passo 48 só cobria a troca de mapa com os dois vivos.
+- **Correção:**
+  - `coop_checkpoint_save_begin/end`: guarda a vida real dos dois slots (`hp_cp`) e, depois do checkpoint do jogo, põe a do P1 no valor único e na cópia do checkpoint (`0x80158762`, `0x8011E352`), mesmo se o P2 estava trocado;
+  - `coop_checkpoint_restore_end`: marca que a próxima carga é um continue;
+  - `coop_p2_model` (retorno de `func_800593EC`): na 1ª e na 2ª criação depois do continue, cada jogador recebe a própria vida do checkpoint; novo jogo limpa tudo.
+- **Log:** `coop: lad hp_checkpoint <vida P1> <vida P2>` e `coop: lad hp_continue <jogador> <vida que o jogo pôs> <vida final>`.
+- **A testar:** tomar dano com um dos dois até um checkpoint (vidas diferentes), morrer e dar continue: cada um volta com a vida que tinha no checkpoint.

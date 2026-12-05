@@ -1643,8 +1643,25 @@ static unsigned char inv_cp[INV_N];
 static int inv_cp_valid;
 static int inv_cp_swapped;
 
+// Passo 76: the game keeps one life value for the player (story block 0x80158760 + 2, written by
+// func_800923F0 from D_801390C0[0]; checkpoint copy at 0x8011E350 + 2). On a continue,
+// func_800593EC gives that value to every player it makes (func_80051914), so both came back with
+// P1's life of the checkpoint (or P2's, when the checkpoint ran while P2 was swapped in as player 1).
+// The mod keeps each player's own life at the checkpoint and puts it back after the continue.
+#define STORY_HP     0x80158762u   // u8: the game's single player life value
+#define STORY_HP_CP  0x8011E352u   // its checkpoint copy
+static signed char hp_cp[2];
+static int hp_cp_valid;
+static int hp_cp_pending;          // the next stage load is a continue: give each player their life
+
 RECOMP_HOOK("func_8009C8E0") void coop_checkpoint_save_begin(void) {
     lad_event("checkpoint", 0, 0);
+    hp_cp_valid = 0;
+    if (coop_story_session()) {
+        hp_cp[0] = S8(SLOT0_DATA + 0x176B);
+        hp_cp[1] = S8(SLOT1_DATA + 0x176B);
+        hp_cp_valid = 1;
+    }
     // If P2's inventory is in the globals right now, put P1's back first so the game's own
     // checkpoint keeps P1's (and P2's copy below is the right one).
     inv_cp_swapped = 0;
@@ -1657,6 +1674,15 @@ RECOMP_HOOK("func_8009C8E0") void coop_checkpoint_save_begin(void) {
 }
 
 RECOMP_HOOK_RETURN("func_8009C8E0") void coop_checkpoint_save_end(void) {
+    if (hp_cp_valid && hp_cp[0] > 0) {
+        // The game saved D_801390C0[0]'s life: make it P1's even if P2 was swapped in.
+        U8(STORY_HP) = (unsigned char)hp_cp[0];
+        U8(STORY_HP_CP) = (unsigned char)hp_cp[0];
+    }
+    if (hp_cp_valid && recomp_get_config_u32("log") != 0) {
+        unsigned int v[2] = { (unsigned int)(unsigned char)hp_cp[0], (unsigned int)(unsigned char)hp_cp[1] };
+        lad_log("hp_checkpoint", v, 2);
+    }
     if (inv_cp_swapped) {
         inv_exchange();
         inv_cp_swapped = 0;
@@ -1667,6 +1693,7 @@ RECOMP_HOOK_RETURN("func_8009C8E0") void coop_checkpoint_save_end(void) {
 
 RECOMP_HOOK_RETURN("func_8009C998") void coop_checkpoint_restore_end(void) {
     spawn_restored = 1;                       // Passo 54: the next load is a continue, not a door
+    hp_cp_pending = hp_cp_valid;              // Passo 76: each player gets their checkpoint life back
     // The game just wrote P1's checkpoint inventory into the globals: they are P1's again.
     inv_active = 0;
     inv_depth = 0;
@@ -1684,6 +1711,8 @@ RECOMP_HOOK_RETURN("func_8009C998") void coop_checkpoint_restore_end(void) {
 
 // New game (func_8004DA40 resets the story state): P2's copy is rebuilt at the first stage.
 RECOMP_HOOK_RETURN("func_8004DA40") void coop_inv_new_game(void) {
+    hp_cp_valid = 0;                          // Passo 76: no checkpoint life yet
+    hp_cp_pending = 0;
     spawn_prev_map = 0xFFFFu;                 // Passo 54: a new game starts with a stage start
     inv_p2_valid = 0;
     inv_active = 0;
@@ -3294,6 +3323,19 @@ RECOMP_HOOK_RETURN("func_800D1E24") void coop_hud_update_end(void) {
 // 5. Engineer model (0x3A = 58) for Player 2 after second player creation.
 RECOMP_HOOK_RETURN("func_800593EC") void coop_p2_model(void) {
     spawn_calls++;
+    // Passo 76: on a continue the game gave this player the single saved life; use their own.
+    if (hp_cp_pending && (U8(MODE) & 1) && U8(PLAYERS) == 2 && (spawn_calls == 1 || spawn_calls == 2)) {
+        int k = spawn_calls - 1;
+        unsigned int p = k ? SLOT1_DATA : SLOT0_DATA;
+        int before = S8(p + 0x176B);
+        if (hp_cp[k] > 0) S8(p + 0x176B) = hp_cp[k];
+        if (recomp_get_config_u32("log") != 0) {
+            unsigned int v[3] = { (unsigned int)k, (unsigned int)(unsigned char)before,
+                                  (unsigned int)(unsigned char)S8(p + 0x176B) };
+            lad_log("hp_continue", v, 3);
+        }
+        if (k == 1) hp_cp_pending = 0;
+    }
     if (spawn_calls != 2 || !(U8(MODE) & 1) || U8(PLAYERS) != 2) {
         return;
     }
